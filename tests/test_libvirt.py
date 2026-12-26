@@ -1,5 +1,6 @@
 """Unit tests for libvirt XML metadata, networks, virt-install, volumes, and snapshots."""
 
+import json
 from ipaddress import IPv4Address
 from pathlib import Path
 
@@ -21,7 +22,9 @@ from kslauncher.libvirt import (
     build_network_xml,
     build_virt_install_command,
     build_vm_metadata_xml,
+    collect_other_domain_dependencies,
     delete_volumes_and_refresh_pools,
+    domain_uses_uefi,
     ensure_fleet_network,
     extract_domain_disk_volumes,
     group_dns_hosts,
@@ -247,8 +250,8 @@ def test_backing_store_walker_excludes_cdroms_and_flags_extra_volumes() -> None:
 
     snap_info = parse_snapshot_xml(snap_xml, fallback_name=SnapshotName("snap1"))
     assert snap_info.creation_time == 1730000000
-    assert snap_info.memory_file == Path("/var/lib/libvirt/images/servera.snap1.mem")
-    assert snap_info.disk_paths == (
+    assert snap_info.is_external is True
+    assert tuple(p for d in snap_info.disks for p in d.chain) == (
         Path("/var/lib/libvirt/images/servera.snap1"),
         Path("/var/lib/libvirt/images/servera.unlinked-snap"),
         Path("/var/lib/libvirt/images/untracked-extra.snap1"),
@@ -270,12 +273,19 @@ def test_backing_store_walker_excludes_cdroms_and_flags_extra_volumes() -> None:
     )
 
     def respond(argv: list[str], _stdin: str | None) -> Result:
-        if "dumpxml" in argv:
+        sub = argv[3]
+        if sub == "dumpxml":
             return Result(returncode=0, stdout=domain_xml, stderr="")
-        if "snapshot-list" in argv:
+        if sub == "snapshot-list":
             return Result(returncode=0, stdout="snap1\n", stderr="")
-        if "snapshot-dumpxml" in argv:
+        if sub == "snapshot-dumpxml":
             return Result(returncode=0, stdout=snap_xml, stderr="")
+        if sub == "vol-dumpxml":
+            return Result(
+                returncode=0,
+                stdout="<volume><target><format type='raw'/></target></volume>",
+                stderr="",
+            )
         return Result(returncode=0, stdout="", stderr="")
 
     plan = inspect_vm_volumes(FakeRunner(respond), VmName("servera"), meta)
@@ -284,7 +294,6 @@ def test_backing_store_walker_excludes_cdroms_and_flags_extra_volumes() -> None:
         Path("/var/lib/libvirt/images/untracked-extra.qcow2"),
         Path("/var/lib/libvirt/images/untracked-extra.snap1"),
     )
-    assert plan.memory_files == (Path("/var/lib/libvirt/images/servera.snap1.mem"),)
     assert plan.cdrom_paths == (Path("/var/lib/libvirt/images/isos/rhel.iso"),)
     assert Path("/var/lib/libvirt/images/isos/rhel.iso") not in plan.all_deletable
 
@@ -582,3 +591,360 @@ def test_start_vm_stop_vm_and_wait_for_ssh_ready() -> None:
     states["c"] = "shut off"
     with pytest.raises(ExecutionError, match="state 'shut off' while waiting for SSH"):
         wait_for_vms_ssh_ready(runner, FakeClock(), [vm], port_probe=lambda _h, _p, _t: False)
+
+
+def test_uefi_boot_flag_metadata_detection_and_nvram_undefine(tmp_path: Path) -> None:
+    iso = tmp_path / "rhel.iso"
+    iso.write_bytes(b"iso")
+    ks = tmp_path / "ks.cfg"
+    ks.write_text("# ks\n", encoding="utf-8")
+    cfg = tmp_path / "kslauncher.toml"
+    cfg.write_text(
+        f"""\
+[vms.uefivm]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "rhel10.0"
+boot = "uefi"
+""",
+        encoding="utf-8",
+    )
+    fleet = load_fleet_config(cfg)
+    vm = fleet.vms[VmName("uefivm")]
+    assert vm.boot == "uefi"
+    cmd = build_virt_install_command(vm, staged_kickstart=tmp_path / "ks.cfg")
+    idx = cmd.index("--boot")
+    assert cmd[idx + 1] == "uefi"
+
+    assert domain_uses_uefi('<domain><os firmware="efi"><type>hvm</type></os></domain>') is True
+    assert (
+        domain_uses_uefi(
+            "<domain><os><nvram>/var/lib/libvirt/qemu/nvram/a.fd</nvram></os></domain>"
+        )
+        is True
+    )
+    assert domain_uses_uefi("<domain><os><type>hvm</type></os></domain>") is False
+
+    meta = VmMetadata(
+        fleet=FleetName("f"),
+        source=cfg,
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(),
+        boot="uefi",
+    )
+    assert parse_vm_metadata_xml(build_vm_metadata_xml(meta)) == meta
+
+    runner = FakeRunner(
+        lambda argv, _s: Result(
+            returncode=0, stdout="shut off\n" if "domstate" in argv else "", stderr=""
+        )
+    )
+    remove_vm(runner, VmName("uefivm"), [], uefi=True)
+    assert "--nvram" in runner.calls[1]
+
+
+def test_collect_other_domain_dependencies_resolves_shutoff_clone_and_stops_on_unreadable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = Path("/var/lib/libvirt/images/servera.qcow2")
+    clone = Path("/var/lib/libvirt/images/servera.clone.qcow2")
+
+    # Shut-off clone_vm's dumpxml omits <backingStore>; only vol-dumpxml reveals base.
+    clone_dumpxml = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <source file="{clone}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    servera_dumpxml = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <source file="{base}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    vol_xmls = {
+        str(clone): f"<volume><backingStore><path>{base}</path></backingStore></volume>",
+        str(base): "<volume><target><format type='qcow2'/></target></volume>",
+    }
+    extra_domains: dict[str, str] = {}
+    extra_snaps: dict[str, dict[str, str]] = {}
+    qemu_img_outputs: dict[str, str] = {}
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        if argv[0] == "qemu-img":
+            out = qemu_img_outputs.get(argv[-1], "")
+            return Result(returncode=0 if out else 1, stdout=out, stderr="" if out else "denied")
+        sub = argv[3]
+        if sub == "list":
+            names = ["servera", "clone_vm", *extra_domains]
+            return Result(returncode=0, stdout="\n".join(names) + "\n", stderr="")
+        if sub == "dumpxml":
+            name = argv[4]
+            if name == "clone_vm":
+                return Result(returncode=0, stdout=clone_dumpxml, stderr="")
+            if name in extra_domains:
+                return Result(returncode=0, stdout=extra_domains[name], stderr="")
+            return Result(returncode=0, stdout=servera_dumpxml, stderr="")
+        if sub == "snapshot-list":
+            snaps = extra_snaps.get(argv[4], {})
+            return Result(returncode=0, stdout="\n".join(snaps) + "\n", stderr="")
+        if sub == "snapshot-dumpxml":
+            xml = extra_snaps.get(argv[4], {}).get(argv[5], "")
+            return Result(returncode=0 if xml else 1, stdout=xml, stderr="")
+        if sub == "pool-list":
+            return Result(returncode=0, stdout="default\n", stderr="")
+        if sub == "vol-dumpxml":
+            xml = vol_xmls.get(argv[4], "")
+            return Result(
+                returncode=0 if xml else 1, stdout=xml, stderr="not found" if not xml else ""
+            )
+        return Result(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner(respond)
+    deps = collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+    assert deps[clone] == {VmName("clone_vm")}
+    assert deps[base] == {VmName("clone_vm")}
+
+    # 1) Another VM with a stale snapshot path (nonexistent) and a missing disk (nonexistent)
+    #    is skipped cleanly without blocking.
+    stale_snap_path = tmp_path / "stale-vm.1798304501"
+    missing_disk_path = tmp_path / "missing-disk.qcow2"
+    extra_domains["stale_vm"] = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <source file="{missing_disk_path}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    extra_snaps["stale_vm"] = {
+        "s1": f"""\
+<domainsnapshot>
+    <name>s1</name>
+    <creationTime>1700000100</creationTime>
+    <disks>
+        <disk name="sda" snapshot="external">
+            <source file="{stale_snap_path}"/>
+        </disk>
+    </disks>
+</domainsnapshot>
+"""
+    }
+    deps_with_missing = collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+    assert deps_with_missing[base] == {VmName("clone_vm")}
+
+    # 2) Another VM with a disk outside any libvirt storage pool falls back to
+    #    `qemu-img info -U --backing-chain --output=json`.
+    unpooled_dir = tmp_path / "unpooled"
+    unpooled_dir.mkdir()
+    unpooled_disk = unpooled_dir / "ext-clone.qcow2"
+    unpooled_disk.write_bytes(b"qcow2")
+    extra_domains["unpooled_vm"] = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <source file="{unpooled_disk}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    qemu_img_outputs[str(unpooled_disk)] = json.dumps(
+        [
+            {"filename": str(unpooled_disk), "full-backing-filename": str(base)},
+            {"filename": str(base)},
+        ]
+    )
+    deps_with_unpooled = collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+    assert VmName("unpooled_vm") in deps_with_unpooled[unpooled_disk]
+    assert VmName("unpooled_vm") in deps_with_unpooled[base]
+
+    # 3) Existing disk outside any pool that qemu-img cannot inspect raises ExecutionError
+    #    and suggests adding its parent directory as a storage pool.
+    qemu_img_outputs.clear()
+    with pytest.raises(
+        ExecutionError,
+        match=rf"cannot inspect backing chain.*unpooled_vm.*add {unpooled_dir} as a storage pool",
+    ):
+        collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+
+    # 4) PermissionError on stat() (NOT FileNotFoundError) must NOT skip the path.
+    del extra_domains["unpooled_vm"]
+    secret_disk = tmp_path / "restricted" / "disk.qcow2"
+    extra_domains["secret_vm"] = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <source file="{secret_disk}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    real_stat = Path.stat
+
+    def fake_stat(self: Path, *, follow_symlinks: bool = True) -> object:
+        if self == secret_disk:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    with pytest.raises(
+        ExecutionError,
+        match=rf"cannot inspect backing chain.*secret_vm.*add {secret_disk.parent} as a storage pool",
+    ):
+        collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+
+
+def test_host_block_devices_are_detached_not_deleted_and_ignored_on_other_vms() -> None:
+    target_xml = """\
+<domain><devices>
+    <disk type="file" device="disk">
+        <driver name="qemu" type="qcow2"/>
+        <source file="/var/lib/libvirt/images/servera.qcow2"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+    <disk type="block" device="disk">
+        <driver name="qemu" type="raw"/>
+        <source dev="/dev/vg0/lvdata"/>
+        <target dev="vdb" bus="virtio"/>
+    </disk>
+</devices></domain>
+"""
+    other_xml = """\
+<domain><devices>
+    <disk type="block" device="disk">
+        <driver name="qemu" type="raw"/>
+        <source dev="/dev/sdb"/>
+        <target dev="vda" bus="virtio"/>
+    </disk>
+</devices></domain>
+"""
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        sub = argv[3]
+        if sub == "list":
+            return Result(returncode=0, stdout="servera\nblock_vm\n", stderr="")
+        if sub == "dumpxml":
+            return Result(
+                returncode=0,
+                stdout=other_xml if argv[4] == "block_vm" else target_xml,
+                stderr="",
+            )
+        if sub == "snapshot-list":
+            return Result(returncode=0, stdout="", stderr="")
+        if sub == "vol-dumpxml":
+            if argv[4] == "/var/lib/libvirt/images/servera.qcow2":
+                return Result(
+                    returncode=0,
+                    stdout="<volume><target><format type='qcow2'/></target></volume>",
+                    stderr="",
+                )
+            return Result(returncode=1, stdout="", stderr="not found")
+        return Result(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner(respond)
+    deps = collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+    assert Path("/dev/sdb") not in deps
+
+    meta = VmMetadata(
+        fleet=FleetName("rhel-lab"),
+        source=Path("/tmp/kslauncher.toml"),
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(Path("/var/lib/libvirt/images/servera.qcow2"),),
+    )
+    plan = inspect_vm_volumes(runner, VmName("servera"), meta)
+    assert plan.host_devices == (Path("/dev/vg0/lvdata"),)
+    assert Path("/dev/vg0/lvdata") not in plan.all_deletable
+    assert plan.all_deletable == (Path("/var/lib/libvirt/images/servera.qcow2"),)
+
+
+def test_qcow2_backed_by_block_device_on_target_and_other_vm() -> None:
+    target_overlay = Path("/var/lib/libvirt/images/servera-overlay.qcow2")
+    other_overlay = Path("/var/lib/libvirt/images/other-overlay.qcow2")
+    lv_path = Path("/dev/vg/lv")
+
+    target_xml = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <driver name="qemu" type="qcow2"/>
+        <source file="{target_overlay}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    other_xml = f"""\
+<domain><devices>
+    <disk type="file" device="disk">
+        <driver name="qemu" type="qcow2"/>
+        <source file="{other_overlay}"/>
+        <target dev="sda" bus="sata"/>
+    </disk>
+</devices></domain>
+"""
+    vol_xmls = {
+        str(
+            target_overlay
+        ): f"<volume><backingStore><path>{lv_path}</path></backingStore></volume>",
+        str(other_overlay): f"<volume><backingStore><path>{lv_path}</path></backingStore></volume>",
+    }
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        sub = argv[3]
+        if sub == "list":
+            return Result(returncode=0, stdout="servera\nother_vm\n", stderr="")
+        if sub == "dumpxml":
+            return Result(
+                returncode=0,
+                stdout=other_xml if argv[4] == "other_vm" else target_xml,
+                stderr="",
+            )
+        if sub == "snapshot-list":
+            return Result(returncode=0, stdout="", stderr="")
+        if sub == "vol-dumpxml":
+            xml = vol_xmls.get(argv[4], "")
+            return Result(
+                returncode=0 if xml else 1, stdout=xml, stderr="not found" if not xml else ""
+            )
+        return Result(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner(respond)
+
+    # Another VM with a qcow2 backed by /dev/vg/lv must NOT fail or suggest /dev as a pool.
+    deps = collect_other_domain_dependencies(runner, excluding={VmName("servera")})
+    assert deps[other_overlay] == {VmName("other_vm")}
+    assert lv_path not in deps
+
+    # Target VM with a qcow2 backed by /dev/vg/lv deletes only the qcow2 file, never /dev/vg/lv.
+    meta = VmMetadata(
+        fleet=FleetName("rhel-lab"),
+        source=Path("/tmp/kslauncher.toml"),
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(target_overlay,),
+    )
+    plan = inspect_vm_volumes(runner, VmName("servera"), meta)
+    assert plan.all_deletable == (target_overlay,)
+    assert lv_path not in plan.all_deletable
+    assert plan.host_devices == (lv_path,)

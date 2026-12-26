@@ -364,7 +364,7 @@ vcpus = true
 ram = 128
 disks = []
 disk_bus = "ide"
-boot = "uefi"
+boot = "coreboot"
 nic_pci_slot = 31
 virt_install_args = ["-nevil", "-f", "a", "-c", "b", "-b", "br0", "--file=x", "--bridge=br0", "--nonetworks", "--transient", "--unattended", "--nam=foo", "--netw", "x", "--mem=512", "--cdrom", "a.iso", "--import", "--nodisks", "--print-xml", "--dry-run", "--vcpu=2", "--autoconsole", "text", "--reboot", "--disk=/tmp/a"]
 vars = { vm = "bad", fleet = "bad" }
@@ -407,7 +407,7 @@ ssh_users = ["student", "bad\\nHost *", "student"]
     assert msg.count("[defaults] ram: must be >= 256") == 1
     assert "[defaults] disks: must be a non-empty list" in msg
     assert "[defaults] disk_bus: must be one of" in msg
-    assert "[defaults] boot: must be one of bios" in msg
+    assert "[defaults] boot: must be one of bios, uefi" in msg
     assert "[defaults] nic_pci_slot: must be <= 30" in msg
     assert "'-nevil' (-n) is managed by kslauncher" in msg
     assert "'-f' (-f) is managed by kslauncher" in msg

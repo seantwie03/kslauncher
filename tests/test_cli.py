@@ -20,16 +20,62 @@ class FakeLibvirtState:
 
     def __init__(self) -> None:
         self.domains: dict[str, str] = {}
+        self.domain_disks: dict[str, list[tuple[str, str]]] = {}
+        self.domain_cdroms: dict[str, list[str]] = {}
         self.states: dict[str, str] = {}
         self.metadata: dict[str, str] = {}
         self.networks: dict[str, str] = {}
         self.snapshots: dict[str, dict[str, str]] = {}
+        self.vol_backings: dict[str, str] = {}
+        self.disk_formats: dict[str, str] = {}
+        self.known_volumes: set[str] = {"/isos/rhel.iso"}
         self.deleted_volumes: list[str] = []
         self.refreshed_pools: list[str] = []
         self.domstate_countdown: dict[str, int] = {}
         self.known_os_variants: set[str] = {"rhel10.0"}
         self.fail_vol_delete: set[str] = set()
         self.fail_metadata_set: set[str] = set()
+        self.fail_dumpxml: set[str] = set()
+        self.fail_vol_dumpxml: set[str] = set()
+        self.qemu_img_chains: dict[str, list[dict[str, str]]] = {}
+        self.clock: FakeClock | None = None
+
+    def _render_backing_xml(self, path: str) -> str:
+        backing = self.vol_backings.get(path)
+        if backing is None:
+            return ""
+        inner = self._render_backing_xml(backing)
+        return f"<backingStore type='file'><source file='{backing}'/>{inner}</backingStore>"
+
+    def _render_domain_xml(self, name: str) -> str:
+        if name not in self.domain_disks and name in self.domains:
+            return self.domains[name]
+        is_running = self.states.get(name, "shut off") != "shut off"
+        parts = [f"<domain><name>{name}</name><devices>"]
+        for dev, disk_path in self.domain_disks.get(name, []):
+            backing_xml = self._render_backing_xml(disk_path) if is_running else ""
+            fmt = self.disk_formats.get(disk_path, "qcow2")
+            parts.append(
+                f"<disk type='file' device='disk'>"
+                f"<driver name='qemu' type='{fmt}'/>"
+                f"<source file='{disk_path}'/>"
+                f"{backing_xml}"
+                f"<target dev='{dev}' bus='sata'/>"
+                f"</disk>"
+            )
+        for idx, cdrom_path in enumerate(self.domain_cdroms.get(name, [])):
+            parts.append(
+                f"<disk type='file' device='cdrom'>"
+                f"<driver name='qemu' type='raw'/>"
+                f"<source file='{cdrom_path}'/>"
+                f"<target dev='sr{idx}' bus='sata'/>"
+                f"<readonly/>"
+                f"</disk>"
+            )
+        parts.append("<interface type='network'><source network='lab-net'/></interface>")
+        parts.append("<graphics type='spice'/>")
+        parts.append("</devices></domain>")
+        return "".join(parts)
 
     def runner(self) -> FakeRunner:
         return FakeRunner(self._respond)
@@ -61,19 +107,12 @@ class FakeLibvirtState:
 
         if prog == "virt-install":
             name = argv[argv.index("--name") + 1]
-            self.domains[name] = (
-                f"<domain><name>{name}</name><devices>"
-                f"<disk type='file' device='disk'>"
-                f"<source file='/var/lib/libvirt/images/{name}.qcow2'/>"
-                f"</disk>"
-                f"<disk type='file' device='cdrom'>"
-                f"<source file='/isos/rhel.iso'/>"
-                f"</disk>"
-                f"<interface type='network'><source network='lab-net'/></interface>"
-                f"<graphics type='spice'/>"
-                f"</devices></domain>"
-            )
+            disk_path = f"/var/lib/libvirt/images/{name}.qcow2"
+            self.domain_disks[name] = [("sda", disk_path)]
+            self.domain_cdroms[name] = ["/isos/rhel.iso"]
+            self.known_volumes.add(disk_path)
             self.states[name] = "running"
+            self.domains[name] = self._render_domain_xml(name)
             self.domstate_countdown[name] = 2
             return Result(returncode=0, stdout="Starting install...\n", stderr="")
 
@@ -82,6 +121,12 @@ class FakeLibvirtState:
 
         if prog == "virt-viewer":
             return Result(returncode=0, stdout="", stderr="")
+
+        if prog == "qemu-img":
+            entries = self.qemu_img_chains.get(argv[-1])
+            if entries is None:
+                return Result(returncode=1, stdout="", stderr="Could not open image")
+            return Result(returncode=0, stdout=json.dumps(entries), stderr="")
 
         if prog == "virsh":
             return self._virsh(argv)
@@ -113,9 +158,13 @@ class FakeLibvirtState:
             return Result(returncode=0, stdout=self.states.get(name, "shut off") + "\n", stderr="")
         if sub == "dumpxml":
             name = args[1]
+            if name in self.fail_dumpxml:
+                return Result(
+                    returncode=1, stdout="", stderr="permission denied reading domain XML"
+                )
             if name not in self.domains:
                 return Result(returncode=1, stdout="", stderr="domain not found")
-            return Result(returncode=0, stdout=self.domains[name], stderr="")
+            return Result(returncode=0, stdout=self._render_domain_xml(name), stderr="")
         if sub == "metadata":
             name = args[1]
             if "--set" in args:
@@ -153,6 +202,23 @@ class FakeLibvirtState:
         if sub == "snapshot-dumpxml":
             xml = self.snapshots.get(args[1], {}).get(args[2], "")
             return Result(returncode=0 if xml else 1, stdout=xml, stderr="")
+        if sub == "snapshot-create-as":
+            vm_name = args[1]
+            snap_name = args[2]
+            created_ts = 1700000000 + len(self.snapshots.get(vm_name, {})) * 100
+            self.snapshots.setdefault(vm_name, {})[snap_name] = (
+                f"<domainsnapshot><name>{snap_name}</name>"
+                f"<creationTime>{created_ts}</creationTime>"
+                f"<state>{self.states.get(vm_name, 'shut off')}</state>"
+                f"<disks><disk name='sda' snapshot='internal'/></disks>"
+                f"</domainsnapshot>"
+            )
+            return Result(returncode=0, stdout="", stderr="")
+        if sub == "snapshot-revert":
+            return Result(returncode=0, stdout="", stderr="")
+        if sub == "snapshot-delete":
+            self.snapshots.get(args[1], {}).pop(args[2], None)
+            return Result(returncode=0, stdout="", stderr="")
         if sub == "destroy":
             self.states[args[1]] = "shut off"
             return Result(returncode=0, stdout="", stderr="")
@@ -166,10 +232,33 @@ class FakeLibvirtState:
         if sub == "undefine":
             name = args[1]
             self.domains.pop(name, None)
+            self.domain_disks.pop(name, None)
+            self.domain_cdroms.pop(name, None)
             self.states.pop(name, None)
             self.metadata.pop(name, None)
             self.snapshots.pop(name, None)
             return Result(returncode=0, stdout="", stderr="")
+        if sub == "vol-dumpxml":
+            vol_path = args[1]
+            if vol_path in self.fail_vol_dumpxml or (
+                vol_path not in self.known_volumes and vol_path not in self.vol_backings
+            ):
+                return Result(returncode=1, stdout="", stderr="Storage volume not found")
+            backing = self.vol_backings.get(vol_path)
+            if backing is not None:
+                return Result(
+                    returncode=0,
+                    stdout=(
+                        "<volume><target><format type='qcow2'/></target>"
+                        f"<backingStore><path>{backing}</path></backingStore></volume>"
+                    ),
+                    stderr="",
+                )
+            return Result(
+                returncode=0,
+                stdout="<volume><target><format type='raw'/></target></volume>",
+                stderr="",
+            )
         if sub == "vol-pool":
             return Result(returncode=0, stdout="default\n", stderr="")
         if sub == "vol-delete":
@@ -236,6 +325,7 @@ def _runtime(
     out = io.StringIO()
     err = io.StringIO()
     clock = FakeClock()
+    state.clock = clock
     paths = AccessPaths(home=tmp_path / "home", data_dir=tmp_path / "data")
     host = HostEnv(
         which=lambda name: f"/usr/bin/{name}",
@@ -682,3 +772,307 @@ def test_cli_start_and_stop_with_wait_and_force(tmp_path: Path) -> None:
     assert "servera: already shut off" in out.getvalue()
     assert "stopped serverb" in out.getvalue()
     assert state.states["serverb"] == "shut off"
+
+
+def test_cli_snap_create_list_revert_and_rm(tmp_path: Path) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "--wait"], runtime=rt) == int(ExitCode.SUCCESS)
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["start"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # snap create with explicit --snap across both VMs
+    rt, out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "--snap", "fresh"], runtime=rt) == int(ExitCode.SUCCESS)
+    assert "created snapshot 'fresh' on servera" in out.getvalue()
+    assert "created snapshot 'fresh' on serverb" in out.getvalue()
+
+    # Second snapshot only on servera -> uneven histories
+    rt, out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "servera", "--snap", "before-lvm"], runtime=rt) == int(
+        ExitCode.SUCCESS
+    )
+
+    # snap list from another directory using --fleet name
+    rt, out, _err, _ = _runtime(state, tmp_path, tmp_path)
+    assert main(["snap", "list", "--fleet", "rhel-lab"], runtime=rt) == int(ExitCode.SUCCESS)
+    assert "fresh" in out.getvalue()
+    assert "before-lvm" in out.getvalue()
+
+    # snap revert without -y in non-TTY errors with exit 1
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "pass -y/--yes" in err.getvalue()
+
+    # snap revert with -y reverts each VM to its own latest snapshot
+    rt, out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert", "-y"], runtime=rt) == int(ExitCode.SUCCESS)
+    assert "servera -> before-lvm" in out.getvalue()
+    assert "serverb -> fresh" in out.getvalue()
+
+    # snap rm works in parallel right after revert even while VMs sharing the ISO are running
+    rt, out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "rm", "--snap", "fresh", "-y"], runtime=rt) == int(ExitCode.SUCCESS), (
+        err.getvalue()
+    )
+    assert "deleted snapshot 'fresh' on servera" in out.getvalue()
+    assert "deleted snapshot 'fresh' on serverb" in out.getvalue()
+    assert "fresh" not in state.snapshots["servera"]
+    assert "fresh" not in state.snapshots["serverb"]
+
+    # Attaching a writable raw disk makes snap create refuse with a clear error naming the disk
+    raw_disk = "/var/lib/libvirt/images/extra-raw.img"
+    state.domain_disks["servera"].append(("vdb", raw_disk))
+    state.disk_formats[raw_disk] = "raw"
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "--snap", "with-raw"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "extra-raw.img" in err.getvalue()
+    assert "'qcow2'" in err.getvalue()
+
+
+def test_cli_rm_and_replace_refuse_when_shutoff_clone_depends_on_disk(tmp_path: Path) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "--wait"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Register an external shut-off clone VM whose dumpxml omits <backingStore>;
+    # vol-dumpxml reveals servera.clone.qcow2 -> servera.qcow2.
+    clone_disk = "/var/lib/libvirt/images/servera.clone.qcow2"
+    state.domains["clone-vm"] = ""
+    state.domain_disks["clone-vm"] = [("sda", clone_disk)]
+    state.states["clone-vm"] = "shut off"
+    state.known_volumes.add(clone_disk)
+    state.vol_backings[clone_disk] = "/var/lib/libvirt/images/servera.qcow2"
+
+    # Both rm and create --replace must refuse before mutating anything and name clone-vm.
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "servera", "-y"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "clone-vm" in err.getvalue()
+    assert "servera" in state.domains
+
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "servera", "--replace", "-y"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "clone-vm" in err.getvalue()
+    assert "servera" in state.domains
+
+    # If another domain's XML cannot be read, rm stops with exit 3 rather than guessing.
+    state.fail_dumpxml.add("clone-vm")
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "servera", "-y"], runtime=rt) == int(ExitCode.EXECUTION_FAILED)
+    assert "clone-vm" in err.getvalue()
+    assert "servera" in state.domains
+
+
+def test_cli_rm_allows_two_targets_sharing_a_backing_file(tmp_path: Path) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "--wait"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # serverb's disk is backed by servera.qcow2, and both VMs are in the same rm target set.
+    state.vol_backings["/var/lib/libvirt/images/serverb.qcow2"] = (
+        "/var/lib/libvirt/images/servera.qcow2"
+    )
+
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "-y"], runtime=rt) == int(ExitCode.SUCCESS), err.getvalue()
+    assert state.domains == {}
+    assert state.deleted_volumes.count("/var/lib/libvirt/images/servera.qcow2") == 1
+    assert state.deleted_volumes.count("/var/lib/libvirt/images/serverb.qcow2") == 1
+
+
+def test_cli_snap_branching_post_snap_disk_and_rm(tmp_path: Path) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "--wait"], runtime=rt) == int(ExitCode.SUCCESS)
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["start"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Take s1 across both VMs sharing /isos/rhel.iso.
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "--snap", "s1"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Attach an extra qcow2 disk after s1, then take s2.
+    extra_disk = "/var/lib/libvirt/images/post-snap-data.qcow2"
+    state.domain_disks["servera"].append(("sdb", extra_disk))
+    state.known_volumes.add(extra_disk)
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "--snap", "s2"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Parallel revert to s1 needs no delay and never deletes post-snap-data.qcow2.
+    rt, _out, err, clock = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert", "--snap", "s1", "-y"], runtime=rt) == int(ExitCode.SUCCESS), (
+        err.getvalue()
+    )
+    assert clock.slept == []
+    assert extra_disk not in state.deleted_volumes
+
+    # Create s3 on the s1 branch, revert to s2, then revert back to s3, then delete s1 live.
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "create", "--snap", "s3"], runtime=rt) == int(ExitCode.SUCCESS)
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert", "--snap", "s2", "-y"], runtime=rt) == int(ExitCode.SUCCESS), (
+        err.getvalue()
+    )
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert", "--snap", "s3", "-y"], runtime=rt) == int(ExitCode.SUCCESS), (
+        err.getvalue()
+    )
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "rm", "--snap", "s1", "-y"], runtime=rt) == int(ExitCode.SUCCESS), (
+        err.getvalue()
+    )
+
+    # Full rm flags the untracked extra disk and preserves /isos/rhel.iso.
+    rt, out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "-y"], runtime=rt) == int(ExitCode.SUCCESS), err.getvalue()
+    assert "UNTRACKED" in out.getvalue()
+    assert extra_disk in state.deleted_volumes
+    assert "/isos/rhel.iso" not in state.deleted_volumes
+
+
+def test_cli_rm_other_vm_stale_snapshot_missing_disk_and_unpooled_clone(tmp_path: Path) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "--wait"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Register another VM with a nonexistent disk and a nonexistent stale snapshot path:
+    # neither should block removing servera.
+    missing_disk = str(tmp_path / "ghost-vm.qcow2")
+    stale_snap = str(tmp_path / "ghost-vm.1798304501")
+    state.domains["ghost-vm"] = ""
+    state.domain_disks["ghost-vm"] = [("sda", missing_disk)]
+    state.states["ghost-vm"] = "shut off"
+    state.snapshots["ghost-vm"] = {
+        "s1": (
+            "<domainsnapshot><name>s1</name><creationTime>100</creationTime>"
+            f"<disks><disk name='sda' snapshot='external'><source file='{stale_snap}'/></disk></disks>"
+            "</domainsnapshot>"
+        )
+    }
+
+    # Also register an unpooled disk belonging to ext-vm whose qemu-img backing chain
+    # points to servera.qcow2: rm servera must refuse and name ext-vm.
+    ext_dir = tmp_path / "ext-storage"
+    ext_dir.mkdir()
+    ext_disk = ext_dir / "ext-clone.qcow2"
+    ext_disk.write_bytes(b"qcow2")
+    state.domains["ext-vm"] = ""
+    state.domain_disks["ext-vm"] = [("sda", str(ext_disk))]
+    state.states["ext-vm"] = "shut off"
+    state.qemu_img_chains[str(ext_disk)] = [
+        {
+            "filename": str(ext_disk),
+            "full-backing-filename": "/var/lib/libvirt/images/servera.qcow2",
+        },
+        {"filename": "/var/lib/libvirt/images/servera.qcow2"},
+    ]
+
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "servera", "-y"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "ext-vm" in err.getvalue()
+    assert "servera" in state.domains
+
+    # Once ext-vm is gone, ghost-vm (missing disk + stale snapshot path) does not block rm.
+    del state.domains["ext-vm"]
+    del state.domain_disks["ext-vm"]
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "servera", "-y"], runtime=rt) == int(ExitCode.SUCCESS), err.getvalue()
+    assert "servera" not in state.domains
+
+
+def test_cli_host_block_device_detached_and_external_snapshot_handled_safely(
+    tmp_path: Path,
+) -> None:
+    fleet_dir = _make_fleet_dir(tmp_path)
+    state = FakeLibvirtState()
+
+    rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["create", "servera"], runtime=rt) == int(ExitCode.SUCCESS)
+
+    # Attach a host block device to servera and another host block device to an unrelated VM.
+    state.domain_disks.pop("servera")
+    state.domains["servera"] = (
+        "<domain><name>servera</name><devices>"
+        "<disk type='file' device='disk'>"
+        "<driver name='qemu' type='qcow2'/>"
+        "<source file='/var/lib/libvirt/images/servera.qcow2'/>"
+        "<target dev='sda' bus='sata'/>"
+        "</disk>"
+        "<disk type='block' device='disk'>"
+        "<driver name='qemu' type='raw'/>"
+        "<source dev='/dev/vg0/lvdata'/>"
+        "<target dev='vdb' bus='virtio'/>"
+        "</disk>"
+        "<interface type='network'><source network='lab-net'/></interface>"
+        "</devices></domain>"
+    )
+    state.domains["block-other"] = (
+        "<domain><name>block-other</name><devices>"
+        "<disk type='block' device='disk'>"
+        "<driver name='qemu' type='raw'/>"
+        "<source dev='/dev/sdb'/>"
+        "<target dev='vda' bus='virtio'/>"
+        "</disk>"
+        "</devices></domain>"
+    )
+    state.states["block-other"] = "shut off"
+
+    # Simulate an external snapshot created outside kslauncher (e.g. via Virt Manager).
+    state.snapshots["servera"] = {
+        "vm-ext": (
+            "<domainsnapshot><name>vm-ext</name><creationTime>1700000100</creationTime>"
+            "<memory snapshot='external' file='/var/lib/libvirt/images/servera-mem.vm-ext'/>"
+            "<disks><disk name='sda' snapshot='external'>"
+            "<source file='/var/lib/libvirt/images/servera.vm-ext'/>"
+            "</disk></disks></domainsnapshot>"
+        )
+    }
+
+    # snap revert and snap rm both refuse external snapshots clearly before mutating anything.
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "revert", "servera", "-y"], runtime=rt) == int(ExitCode.BAD_INPUT)
+    assert "cannot revert external snapshot" in err.getvalue()
+
+    rt, _out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["snap", "rm", "servera", "--snap", "vm-ext", "-y"], runtime=rt) == int(
+        ExitCode.BAD_INPUT
+    )
+    assert "cannot delete external snapshot" in err.getvalue()
+    assert "vm-ext" in state.snapshots["servera"]
+
+    # Also test a qcow2 backed by /dev/vg/lv on both servera and an unrelated VM:
+    # rm must never delete /dev/vg/lv, must show it as detached/not deleted, and must not
+    # fail on the unrelated VM's backing /dev/vg/lv.
+    state.vol_backings["/var/lib/libvirt/images/servera.qcow2"] = "/dev/vg/lv"
+    state.domains["lv-backed-other"] = (
+        "<domain><name>lv-backed-other</name><devices>"
+        "<disk type='file' device='disk'>"
+        "<driver name='qemu' type='qcow2'/>"
+        "<source file='/var/lib/libvirt/images/other-lv-overlay.qcow2'/>"
+        "<target dev='sda' bus='sata'/>"
+        "</disk>"
+        "</devices></domain>"
+    )
+    state.states["lv-backed-other"] = "shut off"
+    state.known_volumes.add("/var/lib/libvirt/images/other-lv-overlay.qcow2")
+    state.vol_backings["/var/lib/libvirt/images/other-lv-overlay.qcow2"] = "/dev/vg/lv"
+
+    # rm detaches /dev/vg0/lvdata and /dev/vg/lv without deleting either, ignores /dev/sdb
+    # and /dev/vg/lv on other VMs, and warns about possible leftover external snapshot files.
+    rt, out, err, _ = _runtime(state, tmp_path, fleet_dir)
+    assert main(["rm", "servera", "-y"], runtime=rt) == int(ExitCode.SUCCESS), err.getvalue()
+    assert "block device (detached, not deleted): /dev/vg0/lvdata" in out.getvalue()
+    assert "block device (detached, not deleted): /dev/vg/lv" in out.getvalue()
+    assert "/dev/vg0/lvdata" not in state.deleted_volumes
+    assert "/dev/vg/lv" not in state.deleted_volumes
+    assert "external snapshot(s) (vm-ext)" in err.getvalue()
