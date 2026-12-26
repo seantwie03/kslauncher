@@ -1,0 +1,42 @@
+[defaults]
+os_variant = "rhel10.0"
+install_iso = "/var/lib/libvirt/images/isos/rhel-10.0-x86_64-dvd.iso"
+attach_install_iso = true
+kickstart = "ks-server.cfg.j2"
+disk_bus = "sata"
+nic_pci_slot = 8
+ssh_users = ["student", "root"]
+ssh_key = "generate"
+ssh_config = true
+
+[network]
+name = "lab-example-com"
+domain = "lab.example.com"
+cidr = "172.25.250.0/24"
+dhcp_range = ["172.25.250.128", "172.25.250.254"]
+
+[vms.workstation]
+ip = "172.25.250.9"
+vcpus = 2
+ram = 6000
+disks = [20]
+groups = ["graphical_workstations"]
+vars = { system_type = "graphical" }
+
+[vms.servera]
+ip = "172.25.250.10"
+disks = [10, 5, 5, 5]
+groups = ["headless_servers"]
+vars = { system_type = "headless" }
+
+[vms.serverb]
+ip = "172.25.250.11"
+disks = [10, 5, 5, 5]
+groups = ["headless_servers"]
+vars = { system_type = "headless" }
+
+[vms.serverc]
+ip = "172.25.250.12"
+disks = [10, 5, 5, 5]
+groups = ["headless_servers"]
+vars = { system_type = "headless" }
