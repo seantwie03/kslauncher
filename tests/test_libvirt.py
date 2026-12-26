@@ -1,0 +1,584 @@
+"""Unit tests for libvirt XML metadata, networks, virt-install, volumes, and snapshots."""
+
+from ipaddress import IPv4Address
+from pathlib import Path
+
+import pytest
+
+from kslauncher.config import (
+    FleetName,
+    GroupName,
+    NetworkName,
+    SnapshotName,
+    UserName,
+    VmName,
+    load_fleet_config,
+)
+from kslauncher.errors import BadInputError, ExecutionError, MissingPrerequisiteError
+from kslauncher.libvirt import (
+    ManagedVm,
+    VmMetadata,
+    build_network_xml,
+    build_virt_install_command,
+    build_vm_metadata_xml,
+    delete_volumes_and_refresh_pools,
+    ensure_fleet_network,
+    extract_domain_disk_volumes,
+    group_dns_hosts,
+    inspect_vm_volumes,
+    parse_network_dns_hosts,
+    parse_network_metadata_from_xml,
+    parse_vm_metadata_xml,
+    remove_vm,
+    resolve_vm_ip,
+    same_config_path,
+    stamp_vm_metadata,
+    start_vm,
+    stop_vm,
+    validate_create_prerequisites,
+    wait_for_vms_shut_off,
+    wait_for_vms_ssh_ready,
+)
+from kslauncher.preflight import HostEnv
+from kslauncher.process import Result
+from kslauncher.snapshots import list_snapshots, parse_snapshot_xml
+from tests.fakes import FakeClock, FakeRunner
+
+
+def test_vm_metadata_xml_round_trip() -> None:
+    meta = VmMetadata(
+        fleet=FleetName("rhel-lab"),
+        source=Path("/srv/rhel-lab/kslauncher.toml"),
+        network=NetworkName("lab-example-com"),
+        managed_network=NetworkName("lab-example-com"),
+        ip=IPv4Address("172.25.250.10"),
+        groups=(GroupName("headless_servers"),),
+        ssh_users=(UserName("student"), UserName("root")),
+        ssh_key=Path("/home/sean/.local/share/kslauncher/keys/rhel-lab/id_ed25519"),
+        ssh_key_generated=True,
+        ssh_config=True,
+        volumes=(
+            Path("/var/lib/libvirt/images/servera.qcow2"),
+            Path("/var/lib/libvirt/images/servera-1.qcow2"),
+        ),
+    )
+    xml_text = build_vm_metadata_xml(meta)
+    assert parse_vm_metadata_xml(xml_text) == meta
+
+    # Also parses when libvirt wraps elements in the urn:kslauncher:1 namespace.
+    ns_xml = xml_text.replace(
+        "<vm>", '<kslauncher:vm xmlns:kslauncher="urn:kslauncher:1">'
+    ).replace("</vm>", "</kslauncher:vm>")
+    assert parse_vm_metadata_xml(ns_xml) == meta
+
+
+def test_network_xml_groups_duplicate_ips_and_embeds_metadata(tmp_path: Path) -> None:
+    iso = tmp_path / "rhel.iso"
+    iso.write_bytes(b"iso")
+    ks = tmp_path / "ks.cfg"
+    ks.write_text("# ks\n", encoding="utf-8")
+    cfg = tmp_path / "kslauncher.toml"
+    cfg.write_text(
+        f"""\
+fleet = "demo"
+
+[defaults]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "rhel10.0"
+
+[network]
+name = "demo-net"
+domain = "demo.local"
+cidr = "10.10.0.0/24"
+dhcp_range = ["10.10.0.100", "10.10.0.200"]
+
+[vms.a]
+ip = "10.10.0.10"
+
+[vms.b]
+ip = "10.10.0.10"
+""",
+        encoding="utf-8",
+    )
+    fleet = load_fleet_config(cfg)
+    assert fleet.network is not None
+    dns_hosts = group_dns_hosts(
+        ((vm.name, vm.ip) for vm in fleet.vms.values()),
+        domain=fleet.network.domain,
+    )
+    assert dns_hosts == {
+        IPv4Address("10.10.0.10"): ("a", "a.demo.local", "b", "b.demo.local"),
+    }
+
+    net_xml = build_network_xml(fleet, fleet.network, dns_hosts=dns_hosts)
+    net_meta = parse_network_metadata_from_xml(net_xml)
+    assert net_meta is not None
+    assert net_meta.fleet == FleetName("demo")
+    assert parse_network_dns_hosts(net_xml) == dns_hosts
+
+
+def test_ensure_fleet_network_rejects_unmanaged_existing_network(tmp_path: Path) -> None:
+    iso = tmp_path / "rhel.iso"
+    iso.write_bytes(b"iso")
+    ks = tmp_path / "ks.cfg"
+    ks.write_text("# ks\n", encoding="utf-8")
+    cfg = tmp_path / "kslauncher.toml"
+    cfg.write_text(
+        f"""\
+[defaults]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "rhel10.0"
+
+[network]
+name = "existing-net"
+cidr = "10.20.0.0/24"
+
+[vms.a]
+""",
+        encoding="utf-8",
+    )
+    fleet = load_fleet_config(cfg)
+    runner = FakeRunner(
+        lambda _argv, _stdin: Result(
+            returncode=0, stdout="<network><name>existing-net</name></network>", stderr=""
+        )
+    )
+    with pytest.raises(BadInputError, match="belongs to an unmanaged source"):
+        ensure_fleet_network(runner, fleet)
+
+
+def test_build_virt_install_command_device_order_and_flags(tmp_path: Path) -> None:
+    iso = tmp_path / "rhel.iso"
+    iso.write_bytes(b"iso")
+    extra_iso = tmp_path / "tools.iso"
+    extra_iso.write_bytes(b"tools")
+    ks = tmp_path / "ks.cfg"
+    ks.write_text("# ks\n", encoding="utf-8")
+    cfg = tmp_path / "kslauncher.toml"
+    cfg.write_text(
+        f"""\
+[defaults]
+install_iso = "{iso.name}"
+attach_install_iso = true
+isos = ["{extra_iso.name}"]
+kickstart = "{ks.name}"
+os_variant = "rhel10.0"
+disk_bus = "sata"
+nic_pci_slot = 8
+extra_args = ["inst.text", "console=ttyS0"]
+virt_install_args = ["--graphics", "none"]
+
+[vms.servera]
+disks = [10, 5]
+""",
+        encoding="utf-8",
+    )
+    fleet = load_fleet_config(cfg)
+    vm = fleet.vms[VmName("servera")]
+    staged = tmp_path / "ks-servera.cfg"
+    cmd = build_virt_install_command(vm, staged_kickstart=staged)
+
+    disk_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--disk"]
+    assert disk_args == [
+        "pool=default,size=10,format=qcow2,bus=sata,discard=unmap,boot_order=1",
+        "pool=default,size=5,format=qcow2,bus=sata,discard=unmap,boot_order=2",
+        f"{vm.install_iso},device=cdrom,readonly=on",
+        f"{vm.isos[0]},device=cdrom,readonly=on",
+    ]
+    assert "--noautoconsole" in cmd
+    assert "--noreboot" in cmd
+    assert "network=default,address.type=pci,address.bus=0,address.slot=8" in cmd
+    assert "inst.ks=file:ks-servera.cfg inst.text console=ttyS0" in cmd
+    assert cmd[-2:] == ["--graphics", "none"]
+
+
+def test_backing_store_walker_excludes_cdroms_and_flags_extra_volumes() -> None:
+    domain_xml = """\
+<domain>
+    <devices>
+        <disk type="file" device="disk">
+            <source file="/var/lib/libvirt/images/servera.snap1"/>
+            <target dev="sda" bus="sata"/>
+            <backingStore type="file">
+                <source file="/var/lib/libvirt/images/servera.qcow2"/>
+            </backingStore>
+        </disk>
+        <disk type="file" device="disk">
+            <source file="/var/lib/libvirt/images/untracked-extra.qcow2"/>
+            <target dev="sdb" bus="sata"/>
+        </disk>
+        <disk type="file" device="cdrom">
+            <source file="/var/lib/libvirt/images/isos/rhel.iso"/>
+        </disk>
+    </devices>
+</domain>
+"""
+    snap_xml = """\
+<domainsnapshot>
+    <name>snap1</name>
+    <creationTime>1730000000</creationTime>
+    <state>running</state>
+    <memory snapshot="external" file="/var/lib/libvirt/images/servera.snap1.mem"/>
+    <disks>
+        <disk name="sda" snapshot="external">
+            <source file="/var/lib/libvirt/images/servera.snap1"/>
+        </disk>
+        <disk name="sda" snapshot="external">
+            <source file="/var/lib/libvirt/images/servera.unlinked-snap"/>
+        </disk>
+        <disk name="sdb" snapshot="external">
+            <source file="/var/lib/libvirt/images/untracked-extra.snap1"/>
+            <backingStore type="file">
+                <source file="/var/lib/libvirt/images/untracked-extra.qcow2"/>
+            </backingStore>
+        </disk>
+        <disk name="sr0" snapshot="no"/>
+    </disks>
+</domainsnapshot>
+"""
+    disks = extract_domain_disk_volumes(domain_xml)
+    assert disks == (
+        Path("/var/lib/libvirt/images/servera.snap1"),
+        Path("/var/lib/libvirt/images/servera.qcow2"),
+        Path("/var/lib/libvirt/images/untracked-extra.qcow2"),
+    )
+
+    snap_info = parse_snapshot_xml(snap_xml, fallback_name=SnapshotName("snap1"))
+    assert snap_info.creation_time == 1730000000
+    assert snap_info.memory_file == Path("/var/lib/libvirt/images/servera.snap1.mem")
+    assert snap_info.disk_paths == (
+        Path("/var/lib/libvirt/images/servera.snap1"),
+        Path("/var/lib/libvirt/images/servera.unlinked-snap"),
+        Path("/var/lib/libvirt/images/untracked-extra.snap1"),
+        Path("/var/lib/libvirt/images/untracked-extra.qcow2"),
+    )
+
+    meta = VmMetadata(
+        fleet=FleetName("rhel-lab"),
+        source=Path("/tmp/kslauncher.toml"),
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(Path("/var/lib/libvirt/images/servera.qcow2"),),
+    )
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        if "dumpxml" in argv:
+            return Result(returncode=0, stdout=domain_xml, stderr="")
+        if "snapshot-list" in argv:
+            return Result(returncode=0, stdout="snap1\n", stderr="")
+        if "snapshot-dumpxml" in argv:
+            return Result(returncode=0, stdout=snap_xml, stderr="")
+        return Result(returncode=0, stdout="", stderr="")
+
+    plan = inspect_vm_volumes(FakeRunner(respond), VmName("servera"), meta)
+    assert Path("/var/lib/libvirt/images/servera.unlinked-snap") in plan.managed_volumes
+    assert plan.extra_volumes == (
+        Path("/var/lib/libvirt/images/untracked-extra.qcow2"),
+        Path("/var/lib/libvirt/images/untracked-extra.snap1"),
+    )
+    assert plan.memory_files == (Path("/var/lib/libvirt/images/servera.snap1.mem"),)
+    assert plan.cdrom_paths == (Path("/var/lib/libvirt/images/isos/rhel.iso"),)
+    assert Path("/var/lib/libvirt/images/isos/rhel.iso") not in plan.all_deletable
+
+
+def test_resolve_vm_ip_uses_domifaddr_then_dhcp_leases() -> None:
+    meta = VmMetadata(
+        fleet=FleetName("lab"),
+        source=Path("/tmp/kslauncher.toml"),
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(),
+    )
+
+    domif_runner = FakeRunner(
+        lambda argv, _s: (
+            Result(
+                returncode=0,
+                stdout=" Name MAC Protocol Address\n vnet0 52:54:00:aa:bb:cc ipv4 192.168.122.42/24\n",
+                stderr="",
+            )
+            if "domifaddr" in argv
+            else Result(returncode=1, stdout="", stderr="")
+        )
+    )
+    assert resolve_vm_ip(domif_runner, VmName("node1"), meta) == IPv4Address("192.168.122.42")
+
+    def lease_respond(argv: list[str], _stdin: str | None) -> Result:
+        if "domifaddr" in argv:
+            return Result(returncode=1, stdout="", stderr="")
+        if "dumpxml" in argv:
+            return Result(
+                returncode=0,
+                stdout="<domain><devices><interface><mac address='52:54:00:11:22:33'/></interface></devices></domain>",
+                stderr="",
+            )
+        if "net-dhcp-leases" in argv:
+            return Result(
+                returncode=0,
+                stdout=" 2026-12-26 52:54:00:11:22:33 ipv4 192.168.122.77/24 node1 -\n",
+                stderr="",
+            )
+        return Result(returncode=1, stdout="", stderr="")
+
+    assert resolve_vm_ip(FakeRunner(lease_respond), VmName("node1"), meta) == IPv4Address(
+        "192.168.122.77"
+    )
+
+
+def test_wait_for_vms_shut_off_and_stamp_metadata_error() -> None:
+    states = ["running", "running", "shut off", "shut off"]
+    idx = 0
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        nonlocal idx
+        if "domstate" in argv:
+            state = states[min(idx, len(states) - 1)]
+            idx += 1
+            return Result(returncode=0, stdout=f"{state}\n", stderr="")
+        return Result(returncode=0, stdout="", stderr="")
+
+    clock = FakeClock()
+    wait_for_vms_shut_off(FakeRunner(respond), clock, [VmName("a"), VmName("b")], poll_interval=3.0)
+    assert clock.slept == [3.0]
+
+    fail_runner = FakeRunner(lambda _a, _s: Result(returncode=1, stdout="", stderr="xml err"))
+    meta = VmMetadata(
+        fleet=FleetName("f"),
+        source=Path("/tmp/kslauncher.toml"),
+        network=NetworkName("default"),
+        managed_network=None,
+        ip=None,
+        groups=(),
+        ssh_users=(),
+        ssh_key=None,
+        ssh_key_generated=False,
+        ssh_config=False,
+        volumes=(),
+    )
+    with pytest.raises(ExecutionError, match="clean up 'a' manually"):
+        stamp_vm_metadata(fail_runner, VmName("a"), meta)
+
+
+def test_remove_vm_destroys_undefines_with_managed_save_and_refreshes_before_delete(
+    tmp_path: Path,
+) -> None:
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        if "domstate" in argv:
+            return Result(returncode=0, stdout="running\n", stderr="")
+        if "pool-list" in argv:
+            return Result(returncode=0, stdout="default\n", stderr="")
+        if "vol-pool" in argv:
+            return Result(returncode=0, stdout="default\n", stderr="")
+        return Result(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner(respond)
+    errors = remove_vm(runner, VmName("servera"), [Path("/var/lib/libvirt/images/servera.qcow2")])
+    assert errors == ()
+    subcommands = [call[3] for call in runner.calls]
+    assert subcommands == [
+        "domstate",
+        "destroy",
+        "undefine",
+        "pool-list",
+        "pool-refresh",
+        "vol-pool",
+        "vol-delete",
+        "pool-refresh",
+    ]
+    assert "--managed-save" in runner.calls[2]
+
+    # Volume "not found" in libvirt when file STILL exists on disk must report an error.
+    stray = tmp_path / "stray.qcow2"
+    stray.write_bytes(b"data")
+    not_found_runner = FakeRunner(
+        lambda argv, _s: (
+            Result(returncode=1, stdout="", stderr="Storage volume not found")
+            if "vol-delete" in argv
+            else Result(returncode=0, stdout="default\n" if "pool-list" in argv else "", stderr="")
+        )
+    )
+    vol_errors = delete_volumes_and_refresh_pools(not_found_runner, [stray])
+    assert len(vol_errors) == 1
+    assert str(stray) in vol_errors[0]
+
+
+def test_snapshot_errors_raise_and_wait_fails_on_paused_or_timeout() -> None:
+    err_runner = FakeRunner(lambda _a, _s: Result(returncode=1, stdout="", stderr="virsh err"))
+    with pytest.raises(ExecutionError):
+        list_snapshots(err_runner, VmName("servera"))
+
+    paused_runner = FakeRunner(lambda _a, _s: Result(returncode=0, stdout="paused\n", stderr=""))
+    with pytest.raises(ExecutionError, match="unexpected state 'paused'"):
+        wait_for_vms_shut_off(paused_runner, FakeClock(), [VmName("servera")])
+
+    stuck_runner = FakeRunner(lambda _a, _s: Result(returncode=0, stdout="running\n", stderr=""))
+    with pytest.raises(ExecutionError, match="timed out"):
+        wait_for_vms_shut_off(
+            stuck_runner, FakeClock(), [VmName("servera")], poll_interval=5.0, timeout_seconds=10.0
+        )
+
+
+def test_same_config_path_and_validate_create_prerequisites(tmp_path: Path) -> None:
+    real_dir = tmp_path / "var-home"
+    real_dir.mkdir()
+    link_dir = tmp_path / "home"
+    link_dir.symlink_to(real_dir)
+    real_cfg = real_dir / "kslauncher.toml"
+    iso = real_dir / "rhel.iso"
+    iso.write_bytes(b"iso")
+    ks = real_dir / "ks.cfg"
+    ks.write_text("# ks\n", encoding="utf-8")
+    real_cfg.write_text(
+        f"""\
+[vms.a]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "bogus-os"
+storage_pool = "missing-pool"
+network = "missing-net"
+""",
+        encoding="utf-8",
+    )
+    assert same_config_path(real_cfg, link_dir / "kslauncher.toml")
+
+    fleet = load_fleet_config(real_cfg)
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        if argv[0] == "osinfo-query":
+            return Result(returncode=1, stdout="Short ID\n--------\n", stderr="")
+        return Result(returncode=1, stdout="", stderr="not found")
+
+    with pytest.raises(MissingPrerequisiteError) as exc_info:
+        validate_create_prerequisites(
+            FakeRunner(respond),
+            fleet,
+            list(fleet.vms.values()),
+            host=HostEnv(which=lambda name: f"/usr/bin/{name}"),
+        )
+    msg = str(exc_info.value)
+    assert "storage pool 'missing-pool' does not exist" in msg
+    assert "libvirt network 'missing-net' does not exist" in msg
+    assert "unknown os_variant 'bogus-os'" in msg
+
+    # generic and detect=on,... are accepted without osinfo-query failing.
+    real_cfg.write_text(
+        f"""\
+[vms.a]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "generic"
+
+[vms.b]
+install_iso = "{iso.name}"
+kickstart = "{ks.name}"
+os_variant = "detect=on,require=off"
+""",
+        encoding="utf-8",
+    )
+    special_fleet = load_fleet_config(real_cfg)
+
+    def ok_pool_net(argv: list[str], _stdin: str | None) -> Result:
+        if "pool-info" in argv:
+            return Result(returncode=0, stdout="State: running\n", stderr="")
+        if "net-info" in argv:
+            return Result(returncode=0, stdout="Active: yes\n", stderr="")
+        return Result(returncode=1, stdout="", stderr="should not call osinfo-query")
+
+    validate_create_prerequisites(
+        FakeRunner(ok_pool_net),
+        special_fleet,
+        list(special_fleet.vms.values()),
+        host=HostEnv(which=lambda name: f"/usr/bin/{name}"),
+    )
+
+
+def test_start_vm_stop_vm_and_wait_for_ssh_ready() -> None:
+    states = {"a": "shut off", "b": "running", "c": "paused"}
+
+    def respond(argv: list[str], _stdin: str | None) -> Result:
+        sub = argv[3]
+        vm = argv[4]
+        if sub == "domstate":
+            return Result(returncode=0, stdout=f"{states[vm]}\n", stderr="")
+        if sub in {"start", "resume"}:
+            states[vm] = "running"
+        elif sub in {"shutdown", "destroy"}:
+            states[vm] = "shut off"
+        return Result(returncode=0, stdout="", stderr="")
+
+    runner = FakeRunner(respond)
+    assert start_vm(runner, VmName("a")) is True
+    assert start_vm(runner, VmName("b")) is False
+    assert start_vm(runner, VmName("c")) is True
+    assert [c[3:5] for c in runner.calls if c[3] != "domstate"] == [
+        ["start", "a"],
+        ["resume", "c"],
+    ]
+
+    assert stop_vm(runner, VmName("a"), force=False) is True
+    assert stop_vm(runner, VmName("a"), force=False) is False
+    assert stop_vm(runner, VmName("b"), force=True) is True
+    assert [c[3:5] for c in runner.calls[-5:] if c[3] != "domstate"] == [
+        ["shutdown", "a"],
+        ["destroy", "b"],
+    ]
+
+    # wait_for_vms_ssh_ready succeeds once port 22 opens
+    vm = ManagedVm(
+        name=VmName("c"),
+        metadata=VmMetadata(
+            fleet=FleetName("f"),
+            source=Path("/tmp/kslauncher.toml"),
+            network=NetworkName("default"),
+            managed_network=None,
+            ip=IPv4Address("172.25.250.10"),
+            groups=(),
+            ssh_users=(),
+            ssh_key=None,
+            ssh_key_generated=False,
+            ssh_config=False,
+            volumes=(),
+        ),
+    )
+    probes = [False, True]
+    probe_idx = 0
+
+    def fake_probe(_host: str, _port: int, _timeout: float) -> bool:
+        nonlocal probe_idx
+        val = probes[min(probe_idx, len(probes) - 1)]
+        probe_idx += 1
+        return val
+
+    clock = FakeClock()
+    wait_for_vms_ssh_ready(runner, clock, [vm], port_probe=fake_probe, poll_interval=2.0)
+    assert clock.slept == [2.0]
+
+    # Timeout raises ExecutionError
+    with pytest.raises(ExecutionError, match="timed out.*waiting for SSH"):
+        wait_for_vms_ssh_ready(
+            runner,
+            FakeClock(),
+            [vm],
+            port_probe=lambda _h, _p, _t: False,
+            poll_interval=5.0,
+            timeout_seconds=10.0,
+        )
+
+    # VM shutting off while waiting fails fast
+    states["c"] = "shut off"
+    with pytest.raises(ExecutionError, match="state 'shut off' while waiting for SSH"):
+        wait_for_vms_ssh_ready(runner, FakeClock(), [vm], port_probe=lambda _h, _p, _t: False)
