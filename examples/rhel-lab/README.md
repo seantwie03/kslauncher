@@ -21,8 +21,8 @@ ksvalidator <(kslauncher render servera)
 # Create all four VMs and wait for Kickstart installs to finish
 kslauncher create --wait
 
-# Start VMs when ready (kslauncher never starts VMs after install)
-virsh --connect qemu:///system start workstation servera serverb serverc
+# Start VMs and wait for first boot + SSH port 22 to come up
+kslauncher start --wait
 
 # Check fleet status and SSH into a VM (using generated ~/.ssh/config.d/kslauncher-rhel-lab.conf)
 kslauncher ps
@@ -31,6 +31,9 @@ ssh servera-root
 
 # Emit an Ansible inventory
 kslauncher inventory
+
+# Shut down VMs gracefully when finished
+kslauncher stop --wait
 
 # Tear down the entire fleet (VMs, disks, managed network, SSH config, generated key)
 kslauncher rm
