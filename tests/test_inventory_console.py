@@ -118,7 +118,7 @@ def test_console_auto_prefers_viewer_then_cockpit_then_serial() -> None:
             return Result(returncode=0, stdout="active\n", stderr="")
         return Result(returncode=0, stdout="", stderr="")
 
-    # 1) Graphical VM + GUI session + virt-viewer -> virt-viewer
+    # 1) Graphical VM + GUI session + virt-viewer -> detached virt-viewer
     runner = FakeRunner(respond_graphical)
     host_viewer = HostEnv(which=lambda name: f"/usr/bin/{name}")
     open_console(
@@ -129,6 +129,7 @@ def test_console_auto_prefers_viewer_then_cockpit_then_serial() -> None:
         environ={"DISPLAY": ":0"},
     )
     assert runner.calls[-1] == ["virt-viewer", "--connect", "qemu:///system", "ws"]
+    assert runner.detached[-1] is True
 
     # 2) Graphical VM + GUI session + no virt-viewer + Cockpit active -> xdg-open Cockpit
     runner2 = FakeRunner(respond_graphical)
@@ -174,8 +175,24 @@ def test_console_explicit_modes_and_errors() -> None:
 
     ok_runner = FakeRunner()
     no_tools = HostEnv(which=lambda _n: None, cockpit_machines_installed=lambda: False)
+    with pytest.raises(MissingPrerequisiteError, match="no graphical session found"):
+        open_console(
+            ok_runner,
+            VmName("srv"),
+            mode="viewer",
+            host=HostEnv(which=lambda name: f"/usr/bin/{name}"),
+            environ={},
+        )
+    assert not any(call[0] == "virt-viewer" for call in ok_runner.calls)
+
     with pytest.raises(MissingPrerequisiteError, match="virt-viewer is not installed"):
-        open_console(ok_runner, VmName("srv"), mode="viewer", host=no_tools)
+        open_console(
+            ok_runner,
+            VmName("srv"),
+            mode="viewer",
+            host=no_tools,
+            environ={"DISPLAY": ":0"},
+        )
     with pytest.raises(MissingPrerequisiteError, match="cockpit-machines is not installed"):
         open_console(ok_runner, VmName("srv"), mode="cockpit", host=no_tools)
 

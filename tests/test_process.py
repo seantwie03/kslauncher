@@ -106,6 +106,27 @@ def test_run_empty_args_raises_value_error() -> None:
         run([])
 
 
+def test_run_detach_spawns_new_session_and_returns_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake_popen(argv: list[str], **kwargs: object) -> object:
+        seen.append((argv, dict(kwargs)))
+        return object()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    result = run(["virt-viewer", "--connect", "qemu:///system", "servera"], detach=True)
+    assert result == Result(returncode=0, stdout="", stderr="")
+    assert len(seen) == 1
+    argv, kwargs = seen[0]
+    assert argv == ["virt-viewer", "--connect", "qemu:///system", "servera"]
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+
+
 def test_fake_runner_respects_capture_and_fake_clock() -> None:
     runner = FakeRunner(lambda argv, _stdin: Result(returncode=0, stdout=argv[0], stderr="err"))
 

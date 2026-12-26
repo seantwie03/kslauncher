@@ -34,7 +34,7 @@ def open_console(
 
     match mode:
         case "viewer":
-            _run_viewer(runner, vm_name, env)
+            _run_viewer(runner, vm_name, env, proc_env)
         case "cockpit":
             _run_cockpit(runner, env)
         case "serial":
@@ -56,7 +56,7 @@ def _run_auto(
 
     if has_graphics and has_gui_session:
         if host.which("virt-viewer") is not None:
-            _run_viewer(runner, vm_name, host)
+            _run_viewer(runner, vm_name, host, environ)
             return
         if _cockpit_ready(runner, host) and host.which("xdg-open") is not None:
             runner(["xdg-open", COCKPIT_MACHINES_URL], capture=False, check=True)
@@ -65,12 +65,22 @@ def _run_auto(
     _run_serial(runner, vm_name)
 
 
-def _run_viewer(runner: Runner, vm_name: VmName, host: HostEnv) -> None:
+def _run_viewer(
+    runner: Runner,
+    vm_name: VmName,
+    host: HostEnv,
+    environ: Mapping[str, str],
+) -> None:
+    if not (environ.get("DISPLAY") or environ.get("WAYLAND_DISPLAY")):
+        raise MissingPrerequisiteError(
+            "no graphical session found (DISPLAY and WAYLAND_DISPLAY are unset); "
+            "pass --mode serial or run from a desktop session"
+        )
     if host.which("virt-viewer") is None:
         raise MissingPrerequisiteError(
             "virt-viewer is not installed; install it or pass --mode cockpit / --mode serial"
         )
-    runner(["virt-viewer", "--connect", LIBVIRT_URI, str(vm_name)], capture=False, check=True)
+    runner(["virt-viewer", "--connect", LIBVIRT_URI, str(vm_name)], detach=True)
 
 
 def _run_cockpit(runner: Runner, host: HostEnv) -> None:

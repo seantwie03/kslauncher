@@ -24,6 +24,7 @@ class FakeRunner:
         self.calls: list[list[str]] = []
         self.inputs: list[str | None] = []
         self.captured: list[bool] = []
+        self.detached: list[bool] = []
 
     def __call__(
         self,
@@ -32,11 +33,13 @@ class FakeRunner:
         input: str | None = None,
         capture: bool = False,
         check: bool = True,
+        detach: bool = False,
     ) -> Result:
         argv = [str(arg) for arg in args]
         self.calls.append(argv)
         self.inputs.append(input)
         self.captured.append(capture)
+        self.detached.append(detach)
         raw_result = self.respond(argv, input) if self.respond is not None else OK
         result = (
             raw_result

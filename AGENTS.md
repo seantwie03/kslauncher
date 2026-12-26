@@ -6,6 +6,29 @@ This file provides guidance to coding agents working in the `kslauncher` reposit
 
 `kslauncher` is a standalone Python CLI for creating, snapshotting, reverting, and tearing down KVM/libvirt (`qemu:///system`) virtual machines from Kickstart files. It uses `uv` with the `uv_build` backend and a `src/kslauncher/` package layout targeting Python 3.12+. Runtime dependencies are the Python standard library plus `jinja2` for `.j2` Kickstart templates (no YAML library; inventory YAML is emitted directly).
 
+## Module Map
+
+- `src/kslauncher/cli.py` — `argparse` subcommands, unified fleet/VM target resolution, confirmation prompts, and high-level command orchestration.
+- `src/kslauncher/config.py` — Single source of truth for the `kslauncher.toml` schema: `NewType` identifiers, frozen dataclasses, defaults merging, strict validation, and path resolution.
+- `src/kslauncher/errors.py` — Typed `KslauncherError` hierarchy mapped to consistent CLI exit codes (`1`, `2`, `3`, `130`).
+- `src/kslauncher/process.py` — Injectable `Runner` / `Clock` protocols and `run()` wrapper (`LC_ALL=C.UTF-8`, optional detached GUI spawn via `detach=True`).
+- `src/kslauncher/preflight.py` — `HostEnv` probes, `virsh()` helper, host prerequisite checks, and `kslauncher doctor`.
+- `src/kslauncher/kickstart.py` — Raw Kickstart staging, `.j2` rendering (`StrictUndefined`), and side-effect-free placeholder SSH keys.
+- `src/kslauncher/libvirt.py` — `qemu:///system` wrappers, `urn:kslauncher:1` XML metadata, managed NAT networks + `<dns><host>` syncing, `virt-install` command builder, volume/backing-chain inspection, shared-disk safety, and VM lifecycle (`create`/`start`/`stop`/`rm`).
+- `src/kslauncher/snapshots.py` — Parallel internal snapshot engine (`create`/`list`/`revert`/`rm`), `qcow2` disk/NVRAM compatibility checks, `<creationTime>` sorting, and external-snapshot rejection.
+- `src/kslauncher/access.py` — Generated Ed25519 keys, `~/.ssh/config.d/kslauncher-<fleet>.conf` syncing, and per-fleet `known_hosts` management.
+- `src/kslauncher/inventory.py` — Hand-written YAML and JSON Ansible inventory emitters (`ansible_user` defaults to `ssh_users[0]`, falling back to `root`).
+- `src/kslauncher/console.py` — Detached `virt-viewer`, `virsh console`, and Cockpit console launcher.
+
+## Design Decisions
+
+- **Internal snapshots over external snapshots:** External snapshots caused post-revert data loss on attached disks, shared-ISO `dvd.<epoch>` revert collisions, shared-ISO relabel/lock errors on `snap rm`, orphaned overlays, and failed to restore UEFI NVRAM on offline reverts. Modern Fedora/libvirt defaults to `qcow2` UEFI NVRAM, so plain internal snapshots work cleanly in parallel for BIOS and UEFI guests with shared ISOs and zero extra files. (The external implementation is preserved on the `external-snapshots` branch as a fallback.)
+- **Libvirt `<metadata>` instead of a sidecar state file:** Storing fleet ownership, source config path, IPs, groups, SSH settings, and created volumes under `urn:kslauncher:1` lets `ps`, `snap`, `inventory`, and `rm` work from any directory without a separate database that can drift out of sync.
+- **Create or replace, never update in place:** `create` skips existing VMs in the same fleet and `--replace` rebuilds them cleanly rather than attempting live hardware mutation.
+- **Stdlib dataclasses over Pydantic:** Keeps runtime dependencies minimal (`jinja2` only) while giving strict `ty` checking and full control over multi-error TOML validation and defaults merging in `config.py`.
+- **Never delete anything under `/dev/`:** Host block devices (direct `<source dev=...>` or reached through a `qcow2` backing chain) are detached and listed as not deleted, never passed to `virsh vol-delete`, and never treated as unpooled storage on other VMs.
+- **Standalone CLI, no Ansible playbooks:** `kslauncher` emits Ansible inventories via `kslauncher inventory` but has no Ansible runtime dependency or bundled playbooks.
+
 ## Validation Commands
 
 Run all of these before finishing a task and verify every check passes:
@@ -22,6 +45,12 @@ ec
 
 `mise.toml` pins `editorconfig-checker` under `[tools]` and defines task shortcuts (`fmt`, `fmt-check`, `lint`, `typecheck`, `test`, `ec`, `check`) that wrap the commands above (`mise run check` runs all five validation checks). Do not add `uv` or `python` to `[tools]` (use the global `uv` and let `uv` manage Python), and do not enable `.venv` auto-activation. Update `mise.toml` whenever project validation commands change.
 
+## Documentation Rules
+
+- Any change to CLI behavior, config keys/defaults/bounds, or architecture must update the matching documentation (`README.md`, `docs/configuration.md`, `docs/usage.md`, `AGENTS.md`) in the same commit.
+- Explain each fact in one canonical place and link to it elsewhere instead of duplicating reference material.
+- `tests/test_docs.py` verifies that every config key, literal choice, CLI subcommand, and module stays documented.
+
 ## Python Conventions
 
 - **Formatting & linting (`ruff`):** `line-length = 100` with `extend-select = ["I", "UP", "B", "SIM", "ANN"]`. Every function parameter and return value must have explicit type annotations, and explicit `Any` is disallowed (`ANN401`).
@@ -31,7 +60,7 @@ ec
 
 ## External Commands & Testing
 
-- **Injected process runner:** Route every external command (`virsh`, `virt-install`, `virt-viewer`, `ssh-keygen`, `xdg-open`, `systemctl`) through the injected `process` runner rather than calling `subprocess` directly from domain modules. Pass dependencies (runner, filesystem paths, clock) as parameters so tests can substitute fakes.
+- **Injected process runner:** Route every external command (`virsh`, `virt-install`, `virt-viewer`, `ssh-keygen`, `xdg-open`, `systemctl`, `qemu-img`, `osinfo-query`) through the injected `process` runner rather than calling `subprocess` directly from domain modules. Pass dependencies (runner, filesystem paths, clock) as parameters so tests can substitute fakes.
 - **No live libvirt in unit tests:** Unit tests must never invoke real `virsh`, `virt-install`, or other system tools; use `tests/fakes.py` and keep the autouse `subprocess` guard in `tests/conftest.py` active.
 - **Coverage:** `pytest` runs with `pytest-cov` (`--cov=kslauncher`) and `[tool.coverage.report] fail_under = 85` (target 85–90% coverage across `src/kslauncher/`). Give every new behavior unit tests.
 - **`pykickstart`:** Development-only dependency used in tests to parse rendered example Kickstart files; never import it in `src/kslauncher/`.
