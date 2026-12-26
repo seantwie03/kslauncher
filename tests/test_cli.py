@@ -409,11 +409,13 @@ def test_cli_full_lifecycle_validate_render_create_ps_inventory_rm(tmp_path: Pat
     rt, out, _err, _ = _runtime(state, tmp_path, fleet_dir)
     assert main(["inventory"], runtime=rt) == int(ExitCode.SUCCESS)
     assert "ansible_host: 172.25.250.10" in out.getvalue()
+    assert "ansible_user: student" in out.getvalue()
 
     rt, out, _err, _ = _runtime(state, tmp_path, fleet_dir)
     assert main(["inventory", "--json", "servera"], runtime=rt) == int(ExitCode.SUCCESS)
     inv_data = json.loads(out.getvalue())
     assert list(inv_data["all"]["hosts"]) == ["servera"]
+    assert inv_data["all"]["hosts"]["servera"]["ansible_user"] == "student"
 
     # console
     rt, _out, _err, _ = _runtime(state, tmp_path, fleet_dir)

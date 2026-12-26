@@ -10,7 +10,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from kslauncher.access import AccessPaths
-from kslauncher.config import FleetName, GroupName, VmName
+from kslauncher.config import FleetName, GroupName, UserName, VmName
 from kslauncher.errors import MissingPrerequisiteError
 from kslauncher.libvirt import ManagedVm, resolve_vm_ip
 from kslauncher.process import Runner
@@ -24,6 +24,7 @@ class InventoryHost:
 
     name: VmName
     ip: IPv4Address
+    ansible_user: UserName
     groups: tuple[GroupName, ...]
     ssh_key: Path | None
     known_hosts: Path
@@ -46,10 +47,12 @@ def collect_inventory_hosts(
                 f"VM {vm.name!r} has no static IP and no active DHCP lease; "
                 "start the VM first or set ip in kslauncher.toml"
             )
+        ansible_user = vm.metadata.ssh_users[0] if vm.metadata.ssh_users else UserName("root")
         hosts.append(
             InventoryHost(
                 name=vm.name,
                 ip=ip,
+                ansible_user=ansible_user,
                 groups=vm.metadata.groups,
                 ssh_key=vm.metadata.ssh_key,
                 known_hosts=known_hosts,
@@ -61,7 +64,7 @@ def collect_inventory_hosts(
 def _host_vars(host: InventoryHost) -> dict[str, str]:
     values: dict[str, str] = {
         "ansible_host": str(host.ip),
-        "ansible_user": "root",
+        "ansible_user": str(host.ansible_user),
     }
     if host.ssh_key is not None:
         values["ansible_ssh_private_key_file"] = str(host.ssh_key)

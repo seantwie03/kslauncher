@@ -26,6 +26,7 @@ def _managed_vm(
     *,
     ip: str | None = "172.25.250.10",
     groups: tuple[str, ...] = ("servers",),
+    ssh_users: tuple[str, ...] = ("student", "root"),
     ssh_key: Path | None = Path("/keys/id_ed25519"),
 ) -> ManagedVm:
     return ManagedVm(
@@ -37,7 +38,7 @@ def _managed_vm(
             managed_network=NetworkName("lab-net"),
             ip=IPv4Address(ip) if ip is not None else None,
             groups=tuple(GroupName(g) for g in groups),
-            ssh_users=(UserName("student"),),
+            ssh_users=tuple(UserName(u) for u in ssh_users),
             ssh_key=ssh_key,
             ssh_key_generated=True,
             ssh_config=True,
@@ -49,15 +50,40 @@ def _managed_vm(
 def test_inventory_yaml_and_json_emission(tmp_path: Path) -> None:
     paths = AccessPaths(home=tmp_path / "home", data_dir=tmp_path / "data")
     vms = [
-        _managed_vm("workstation", ip="172.25.250.9", groups=("graphical",)),
-        _managed_vm("servera", ip="172.25.250.10", groups=("headless",), ssh_key=None),
+        _managed_vm(
+            "workstation",
+            ip="172.25.250.9",
+            groups=("graphical",),
+            ssh_users=("student", "root"),
+        ),
+        _managed_vm(
+            "fedora-box",
+            ip="172.25.250.10",
+            groups=("headless",),
+            ssh_users=("sean",),
+            ssh_key=None,
+        ),
+        _managed_vm(
+            "root-only",
+            ip="172.25.250.11",
+            groups=("headless",),
+            ssh_users=(),
+            ssh_key=None,
+        ),
     ]
     hosts = collect_inventory_hosts(FakeRunner(), FleetName("rhel-lab"), vms, paths=paths)
 
     yaml_text = render_inventory_yaml(hosts)
     assert yaml_text.startswith("---\nall:\n  hosts:\n")
     assert (
-        "    workstation:\n      ansible_host: 172.25.250.9\n      ansible_user: root" in yaml_text
+        "    workstation:\n      ansible_host: 172.25.250.9\n      ansible_user: student"
+        in yaml_text
+    )
+    assert (
+        "    fedora-box:\n      ansible_host: 172.25.250.10\n      ansible_user: sean" in yaml_text
+    )
+    assert (
+        "    root-only:\n      ansible_host: 172.25.250.11\n      ansible_user: root" in yaml_text
     )
     assert "ansible_ssh_private_key_file: /keys/id_ed25519" in yaml_text
     assert "StrictHostKeyChecking=accept-new" in yaml_text
@@ -65,9 +91,12 @@ def test_inventory_yaml_and_json_emission(tmp_path: Path) -> None:
     assert "  children:\n    graphical:\n      hosts:\n        workstation:" in yaml_text
 
     parsed = json.loads(render_inventory_json(hosts))
-    assert parsed["all"]["hosts"]["servera"]["ansible_host"] == "172.25.250.10"
-    assert "ansible_ssh_private_key_file" not in parsed["all"]["hosts"]["servera"]
-    assert "servera" in parsed["all"]["children"]["headless"]["hosts"]
+    assert parsed["all"]["hosts"]["workstation"]["ansible_user"] == "student"
+    assert parsed["all"]["hosts"]["fedora-box"]["ansible_host"] == "172.25.250.10"
+    assert parsed["all"]["hosts"]["fedora-box"]["ansible_user"] == "sean"
+    assert parsed["all"]["hosts"]["root-only"]["ansible_user"] == "root"
+    assert "ansible_ssh_private_key_file" not in parsed["all"]["hosts"]["fedora-box"]
+    assert "fedora-box" in parsed["all"]["children"]["headless"]["hosts"]
 
 
 def test_inventory_dhcp_vm_without_ip_raises_missing_prerequisite(tmp_path: Path) -> None:

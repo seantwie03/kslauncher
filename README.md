@@ -54,7 +54,7 @@ Personal fleet configs and Kickstarts containing passwords or keys belong in the
 - `kslauncher start [vm...] [--fleet <path-or-name>] [--wait]` — Start targeted VMs (`--wait` waits until SSH port 22 is reachable).
 - `kslauncher stop [vm...] [--fleet <path-or-name>] [--force] [--wait]` — Shut down targeted VMs gracefully (or power off with `--force`; `--wait` waits until shut off).
 - `kslauncher rm [vm...] [--fleet <path-or-name>] [--keep-network] [-y|--yes]` — Confirm and delete VMs, disks, managed networks, staged kickstarts, and fleet SSH files.
-- `kslauncher inventory [vm...] [--fleet <path-or-name>] [--json]` — Emit an Ansible inventory in YAML or JSON.
+- `kslauncher inventory [vm...] [--fleet <path-or-name>] [--json]` — Emit an Ansible inventory in YAML or JSON (using `ssh_users[0]` as `ansible_user`, falling back to `root` when `ssh_users` is empty).
 - `kslauncher console <vm> [--mode auto|viewer|cockpit|serial]` — Connect via `virt-viewer`, Cockpit, or `virsh console`.
 - `kslauncher snap create [vm...] [--fleet <path-or-name>] [--snap <name>] [--offline]` — Create internal snapshots in parallel. `--offline` shuts down running VMs gracefully first, takes disk-and-NVRAM-only snapshots (no RAM saved), and leaves the VMs shut off.
 - `kslauncher snap list [vm...] [--fleet <path-or-name>]` — List snapshots and timestamps per VM.
