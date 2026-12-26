@@ -62,9 +62,12 @@ from kslauncher.libvirt import (
     VmVolumePlan,
     build_virt_install_command,
     check_managed_network_ownership,
+    collect_other_domain_dependencies,
+    delete_volumes_and_refresh_pools,
     domain_dumpxml,
     domain_exists,
     domain_state,
+    domain_uses_uefi,
     ensure_fleet_network,
     extract_domain_disk_volumes,
     inspect_vm_volumes,
@@ -95,7 +98,18 @@ from kslauncher.preflight import (
     run_doctor,
 )
 from kslauncher.process import Clock, Runner, SystemClock, run
-from kslauncher.snapshots import count_snapshots, list_snapshots
+from kslauncher.snapshots import (
+    check_snap_delete_shared_iso_safety,
+    count_snapshots,
+    create_snapshots,
+    default_snapshot_name,
+    delete_snapshots,
+    format_snapshot_list,
+    list_snapshots,
+    resolve_revert_plan,
+    revert_snapshots,
+    validate_snapshot_name,
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -224,6 +238,41 @@ def build_parser() -> argparse.ArgumentParser:
         help="Console backend (default: auto).",
     )
 
+    p_snap = sub.add_parser("snap", help="Create, list, revert, and delete external snapshots.")
+    snap_sub = p_snap.add_subparsers(dest="snap_command", required=True)
+
+    p_snap_create = snap_sub.add_parser(
+        "create", help="Create external snapshots across target VMs in parallel."
+    )
+    p_snap_create.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names.")
+    p_snap_create.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
+    p_snap_create.add_argument("--snap", help="Snapshot name (defaults to a shared timestamp).")
+    p_snap_create.add_argument(
+        "--offline",
+        action="store_true",
+        help="Shut down running VMs gracefully first, take disk-only snapshots, and leave VMs shut off.",
+    )
+
+    p_snap_list = snap_sub.add_parser("list", help="List snapshots per VM.")
+    p_snap_list.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names.")
+    p_snap_list.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
+
+    p_snap_revert = snap_sub.add_parser(
+        "revert", help="Revert target VMs to a named snapshot or each VM's latest snapshot."
+    )
+    p_snap_revert.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names.")
+    p_snap_revert.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
+    p_snap_revert.add_argument(
+        "--snap", help="Snapshot name to revert to (defaults to each VM's latest snapshot)."
+    )
+    p_snap_revert.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
+
+    p_snap_rm = snap_sub.add_parser("rm", help="Delete a named snapshot across target VMs.")
+    p_snap_rm.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names.")
+    p_snap_rm.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
+    p_snap_rm.add_argument("--snap", required=True, help="Snapshot name to delete.")
+    p_snap_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
+
     return parser
 
 
@@ -295,6 +344,35 @@ def _dispatch(args: argparse.Namespace, rt: CliRuntime) -> int:
     if cmd == "console":
         mode: ConsoleMode = args.mode
         return _cmd_console(rt, vm_name=args.vm, mode=mode)
+    if cmd == "snap":
+        snap_cmd: str = args.snap_command
+        if snap_cmd == "create":
+            return _cmd_snap_create(
+                rt,
+                fleet_arg=args.fleet,
+                vm_names=args.vms,
+                snap_arg=args.snap,
+                offline=args.offline,
+            )
+        if snap_cmd == "list":
+            return _cmd_snap_list(rt, fleet_arg=args.fleet, vm_names=args.vms)
+        if snap_cmd == "revert":
+            return _cmd_snap_revert(
+                rt,
+                fleet_arg=args.fleet,
+                vm_names=args.vms,
+                snap_arg=args.snap,
+                yes=args.yes,
+            )
+        if snap_cmd == "rm":
+            return _cmd_snap_rm(
+                rt,
+                fleet_arg=args.fleet,
+                vm_names=args.vms,
+                snap_arg=args.snap,
+                yes=args.yes,
+            )
+        raise BadInputError(f"unknown snap command: {snap_cmd}")
     raise BadInputError(f"unknown command: {cmd}")
 
 
@@ -699,6 +777,7 @@ def _execute_create(
             ssh_key_generated=ssh_key_generated,
             ssh_config=vm.ssh_config,
             volumes=volumes,
+            boot=vm.boot,
         )
         stamp_vm_metadata(rt.runner, vm.name, meta)
         created_names.append(vm.name)
@@ -877,6 +956,142 @@ def _cmd_console(rt: CliRuntime, *, vm_name: str, mode: ConsoleMode) -> int:
     return int(ExitCode.SUCCESS)
 
 
+def _cmd_snap_create(
+    rt: CliRuntime,
+    *,
+    fleet_arg: str | None,
+    vm_names: Sequence[str],
+    snap_arg: str | None,
+    offline: bool,
+) -> int:
+    ensure_libvirt_prerequisites(rt.runner, host=rt.host)
+    _, _, targets = _resolve_live_fleet(
+        rt, fleet_arg=fleet_arg, vm_names=vm_names, allow_empty=False
+    )
+    snap_name = (
+        validate_snapshot_name(snap_arg) if snap_arg is not None else default_snapshot_name()
+    )
+    result = create_snapshots(
+        rt.runner,
+        rt.clock,
+        [vm.name for vm in targets],
+        snap_name=snap_name,
+        offline=offline,
+    )
+    for vm_name in result.succeeded:
+        print(f"created snapshot {snap_name!r} on {vm_name}", file=rt.stdout)
+    if result.failures:
+        lines = [
+            f"failed to create snapshot {snap_name!r} on {len(result.failures)} VM(s):",
+            *(f"    {vm_name}: {err}" for vm_name, err in result.failures),
+        ]
+        raise ExecutionError("\n".join(lines))
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_snap_list(
+    rt: CliRuntime,
+    *,
+    fleet_arg: str | None,
+    vm_names: Sequence[str],
+) -> int:
+    ensure_libvirt_prerequisites(rt.runner, host=rt.host)
+    _, _, targets = _resolve_live_fleet(
+        rt, fleet_arg=fleet_arg, vm_names=vm_names, allow_empty=False
+    )
+    vm_snaps = [(vm.name, list_snapshots(rt.runner, vm.name)) for vm in targets]
+    print(format_snapshot_list(vm_snaps), file=rt.stdout)
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_snap_revert(
+    rt: CliRuntime,
+    *,
+    fleet_arg: str | None,
+    vm_names: Sequence[str],
+    snap_arg: str | None,
+    yes: bool,
+) -> int:
+    ensure_libvirt_prerequisites(rt.runner, host=rt.host)
+    _, _, targets = _resolve_live_fleet(
+        rt, fleet_arg=fleet_arg, vm_names=vm_names, allow_empty=False
+    )
+    requested_snap = validate_snapshot_name(snap_arg) if snap_arg is not None else None
+    plan = resolve_revert_plan(rt.runner, [vm.name for vm in targets], snap_name=requested_snap)
+
+    summary_lines = [
+        "The following VMs will be reverted (changes since each snapshot will be discarded):",
+        *(f"  {vm_name} -> {snap_name}" for vm_name, snap_name in plan),
+    ]
+    if not _confirm("\n".join(summary_lines), yes=yes, stdin=rt.stdin, stdout=rt.stdout):
+        print("Aborted.", file=rt.stdout)
+        return int(ExitCode.SUCCESS)
+
+    result = revert_snapshots(rt.runner, rt.clock, plan)
+    plan_map = dict(plan)
+    for vm_name in result.succeeded:
+        print(f"reverted {vm_name} -> {plan_map[vm_name]}", file=rt.stdout)
+    if result.failures:
+        lines = [
+            f"failed to revert {len(result.failures)} VM(s):",
+            *(f"    {vm_name}: {err}" for vm_name, err in result.failures),
+        ]
+        raise ExecutionError("\n".join(lines))
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_snap_rm(
+    rt: CliRuntime,
+    *,
+    fleet_arg: str | None,
+    vm_names: Sequence[str],
+    snap_arg: str,
+    yes: bool,
+) -> int:
+    ensure_libvirt_prerequisites(rt.runner, host=rt.host)
+    _, _, targets = _resolve_live_fleet(
+        rt, fleet_arg=fleet_arg, vm_names=vm_names, allow_empty=False
+    )
+    snap_name = validate_snapshot_name(snap_arg)
+    target_names = [vm.name for vm in targets]
+
+    # Verify snapshot exists on all target VMs and shared-ISO safety before prompting.
+    missing = [
+        str(vm_name)
+        for vm_name in target_names
+        if not any(s.name == snap_name for s in list_snapshots(rt.runner, vm_name))
+    ]
+    if missing:
+        raise NotFoundError(f"snapshot {snap_name!r} not found on VM(s): {', '.join(missing)}")
+
+    check_snap_delete_shared_iso_safety(rt.runner, target_names, snap_name=snap_name)
+
+    summary_lines = [
+        f"Snapshot {snap_name!r} will be deleted from the following VM(s):",
+        *(f"  - {vm_name}" for vm_name in target_names),
+    ]
+    if not _confirm("\n".join(summary_lines), yes=yes, stdin=rt.stdin, stdout=rt.stdout):
+        print("Aborted.", file=rt.stdout)
+        return int(ExitCode.SUCCESS)
+
+    result = delete_snapshots(
+        rt.runner,
+        target_names,
+        snap_name=snap_name,
+        delete_volumes_fn=delete_volumes_and_refresh_pools,
+        check_shared_iso=False,
+    )
+    for vm_name in result.succeeded:
+        print(f"deleted snapshot {snap_name!r} on {vm_name}", file=rt.stdout)
+    if result.failures:
+        lines = [
+            f"failed to delete snapshot {snap_name!r} on {len(result.failures)} VM(s):",
+            *(f"    {vm_name}: {err}" for vm_name, err in result.failures),
+        ]
+        raise ExecutionError("\n".join(lines))
+    return int(ExitCode.SUCCESS)
+
+
 # ---------------------------------------------------------------------------
 # Helpers for create --dry-run, rm summary/execution, and prompts
 # ---------------------------------------------------------------------------
@@ -915,11 +1130,49 @@ def _execute_rm(
     target_names = {vm.name for vm in targets}
     remaining = [vm for vm in all_fleet_vms if vm.name not in target_names]
 
-    plans: dict[VmName, tuple[int, VmVolumePlan]] = {}
+    other_deps = collect_other_domain_dependencies(rt.runner, excluding=target_names)
+
+    plans: dict[VmName, tuple[int, VmVolumePlan, bool]] = {}
     for vm in targets:
         snaps = list_snapshots(rt.runner, vm.name)
-        plan = inspect_vm_volumes(rt.runner, vm.name, vm.metadata, snapshots=snaps)
-        plans[vm.name] = (len(snaps), plan)
+        plan = inspect_vm_volumes(
+            rt.runner,
+            vm.name,
+            vm.metadata,
+            snapshots=snaps,
+            other_domain_deps=other_deps,
+        )
+        uefi = vm.metadata.boot == "uefi" or domain_uses_uefi(domain_dumpxml(rt.runner, vm.name))
+        plans[vm.name] = (len(snaps), plan, uefi)
+
+    # Do not flag another target VM's managed volume (e.g. a sibling VM's CD-ROM revert overlay)
+    # as UNTRACKED on this VM when both VMs are being removed together.
+    all_target_managed = {vol for _, plan, _ in plans.values() for vol in plan.managed_volumes}
+    for vm_name, (snap_count, plan, uefi) in list(plans.items()):
+        filtered_extra = tuple(v for v in plan.extra_volumes if v not in all_target_managed)
+        if filtered_extra != plan.extra_volumes:
+            plans[vm_name] = (snap_count, dc_replace(plan, extra_volumes=filtered_extra), uefi)
+
+    shared_conflicts: list[str] = []
+    seen_conflicts: set[tuple[VmName, Path]] = set()
+    for vm in targets:
+        _, plan, _ = plans[vm.name]
+        for vol in plan.all_deletable:
+            dependents = other_deps.get(vol)
+            if dependents and (vm.name, vol) not in seen_conflicts:
+                seen_conflicts.add((vm.name, vol))
+                dep_names = ", ".join(sorted(str(d) for d in dependents))
+                shared_conflicts.append(f"  {vm.name}: {vol} (used by {dep_names})")
+    if shared_conflicts:
+        raise BadInputError(
+            "cannot remove target VM(s) because another VM depends on their storage:\n"
+            + "\n".join(shared_conflicts)
+        )
+
+    for vm in targets:
+        _, plan, _ = plans[vm.name]
+        for warning in plan.warnings:
+            print(f"warning: {warning}", file=rt.stderr)
 
     managed_networks = _managed_networks_for_vms(rt.runner, fleet_name, targets)
     networks_to_remove: list[NetworkName] = []
@@ -942,7 +1195,7 @@ def _execute_rm(
     summary = _format_rm_summary(
         fleet_name=fleet_name,
         targets=targets,
-        plans=plans,
+        plans={name: (count, plan) for name, (count, plan, _uefi) in plans.items()},
         networks_to_remove=networks_to_remove,
         staged_files=staged_files,
         deleting_fleet_access=not remaining and not preserve_fleet_access_for_replace,
@@ -952,12 +1205,20 @@ def _execute_rm(
         print("Aborted.", file=rt.stdout)
         return False
 
-    volume_errors: list[str] = []
+    # Undefine every target VM first, then delete deduplicated volumes once so two targets
+    # in the same `rm` sharing a backing file or overlay clean up cleanly.
+    all_volumes: list[Path] = []
+    seen_volumes: set[Path] = set()
     for vm in targets:
-        _, plan = plans[vm.name]
-        vm_vol_errors = remove_vm(rt.runner, vm.name, plan.all_deletable)
-        volume_errors.extend(vm_vol_errors)
+        _, plan, uefi = plans[vm.name]
+        remove_vm(rt.runner, vm.name, (), uefi=uefi)
+        for vol in plan.all_deletable:
+            if vol not in seen_volumes:
+                seen_volumes.add(vol)
+                all_volumes.append(vol)
         print(f"removed {vm.name}", file=rt.stdout)
+
+    volume_errors = list(delete_volumes_and_refresh_pools(rt.runner, all_volumes))
 
     remove_staged_kickstarts(fleet_name, tuple(vm.name for vm in targets), cache_dir=cache_dir)
 

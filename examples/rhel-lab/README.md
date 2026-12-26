@@ -24,10 +24,16 @@ kslauncher create --wait
 # Start VMs and wait for first boot + SSH port 22 to come up
 kslauncher start --wait
 
+# Take a clean post-first-boot snapshot across all four VMs (stable SSH host keys)
+kslauncher snap create --snap fresh-install
+
 # Check fleet status and SSH into a VM (using generated ~/.ssh/config.d/kslauncher-rhel-lab.conf)
 kslauncher ps
 ssh servera
 ssh servera-root
+
+# Revert the fleet back to its latest snapshot after lab practice
+kslauncher snap revert
 
 # Emit an Ansible inventory
 kslauncher inventory

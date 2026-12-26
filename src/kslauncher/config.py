@@ -41,7 +41,7 @@ GroupName = NewType("GroupName", str)
 UserName = NewType("UserName", str)
 
 DiskBus = Literal["virtio", "sata", "scsi"]
-BootMode = Literal["bios"]
+BootMode = Literal["bios", "uefi"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -131,7 +131,7 @@ DEFAULTS_KEYS: frozenset[str] = VM_KEYS - {"ip"}
 DISK_BUSES: Mapping[str, DiskBus] = MappingProxyType(
     {"virtio": "virtio", "sata": "sata", "scsi": "scsi"}
 )
-BOOT_MODES: Mapping[str, BootMode] = MappingProxyType({"bios": "bios"})
+BOOT_MODES: Mapping[str, BootMode] = MappingProxyType({"bios": "bios", "uefi": "uefi"})
 RESERVED_VAR_NAMES: frozenset[str] = frozenset({"vm", "fleet"})
 RESERVED_GROUP_NAMES: frozenset[str] = frozenset({"all", "ungrouped"})
 

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Protocol
 
 from kslauncher.config import (
+    BootMode,
     FleetConfig,
     FleetName,
     GroupName,
@@ -27,7 +28,14 @@ from kslauncher.config import (
 from kslauncher.errors import BadInputError, ExecutionError, MissingPrerequisiteError
 from kslauncher.preflight import LIBVIRT_URI, HostEnv, virsh
 from kslauncher.process import Clock, Runner
-from kslauncher.snapshots import SnapshotDisk, SnapshotInfo, collect_source_chain, list_snapshots
+from kslauncher.snapshots import (
+    SnapshotDisk,
+    SnapshotInfo,
+    collect_source_chain,
+    list_snapshots,
+    qemu_img_backing_chain,
+    resolve_volume_backing_chain,
+)
 
 METADATA_NS = "urn:kslauncher:1"
 METADATA_KEY = "kslauncher"
@@ -68,6 +76,7 @@ class VmMetadata:
     ssh_key_generated: bool
     ssh_config: bool
     volumes: tuple[Path, ...]
+    boot: BootMode = "bios"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -94,6 +103,7 @@ class VmVolumePlan:
     extra_volumes: tuple[Path, ...]
     memory_files: tuple[Path, ...]
     cdrom_paths: tuple[Path, ...]
+    warnings: tuple[str, ...] = ()
 
     @property
     def all_deletable(self) -> tuple[Path, ...]:
@@ -198,6 +208,7 @@ def build_vm_metadata_xml(meta: VmMetadata) -> str:
         _add_text_child(root, "ip", str(meta.ip))
     _add_text_child(root, "ssh_key_generated", "true" if meta.ssh_key_generated else "false")
     _add_text_child(root, "ssh_config", "true" if meta.ssh_config else "false")
+    _add_text_child(root, "boot", meta.boot)
     if meta.ssh_key is not None:
         _add_text_child(root, "ssh_key", str(meta.ssh_key))
 
@@ -242,6 +253,8 @@ def parse_vm_metadata_xml(xml_text: str) -> VmMetadata | None:
     ssh_key_text = _child_text(root, "ssh_key")
     ssh_key_generated = _child_text(root, "ssh_key_generated") == "true"
     ssh_config = _child_text(root, "ssh_config") == "true"
+    boot_text = _child_text(root, "boot")
+    boot: BootMode = "uefi" if boot_text == "uefi" else "bios"
 
     groups = tuple(GroupName(v) for v in _nested_texts(root, "groups", "group"))
     ssh_users = tuple(UserName(v) for v in _nested_texts(root, "ssh_users", "user"))
@@ -259,6 +272,7 @@ def parse_vm_metadata_xml(xml_text: str) -> VmMetadata | None:
         ssh_key_generated=ssh_key_generated,
         ssh_config=ssh_config,
         volumes=volumes,
+        boot=boot,
     )
 
 
@@ -746,6 +760,9 @@ def build_virt_install_command(vm: VmConfig, *, staged_kickstart: Path) -> list[
         net_spec += f",address.type=pci,address.bus=0,address.slot={vm.nic_pci_slot}"
     cmd.extend(["--network", net_spec])
 
+    if vm.boot == "uefi":
+        cmd.extend(["--boot", "uefi"])
+
     extra_args = " ".join([f"inst.ks=file:{staged_kickstart.name}", *vm.extra_args])
     cmd.extend(
         [
@@ -912,21 +929,190 @@ def domain_has_graphics(domain_xml: str) -> bool:
     return root.find("./devices/graphics") is not None
 
 
+def domain_uses_uefi(domain_xml: str) -> bool:
+    """Return True if DOMAIN_XML configures UEFI firmware or NVRAM."""
+    root = _parse_xml_or_none(domain_xml)
+    if root is None:
+        return False
+    os_el = root.find("os")
+    if os_el is None:
+        return False
+    if os_el.attrib.get("firmware", "").strip().lower() == "efi":
+        return True
+    if os_el.find("nvram") is not None:
+        return True
+    loader_el = os_el.find("loader")
+    return loader_el is not None and loader_el.attrib.get("type", "").strip().lower() == "pflash"
+
+
+def collect_other_domain_dependencies(
+    runner: Runner,
+    *,
+    excluding: set[VmName],
+) -> dict[Path, set[VmName]]:
+    """Map every volume/backing path referenced by libvirt domains outside EXCLUDING to those VMs.
+
+    Resolves full backing chains through ``virsh vol-dumpxml`` because a
+    shut-off VM's ``dumpxml`` may omit ``<backingStore>``. Raises ExecutionError
+    if another domain's disks cannot be read so callers stop rather than guess.
+    """
+    refreshed = False
+    deps: dict[Path, set[VmName]] = {}
+
+    for other in list_all_domains(runner):
+        if other in excluding:
+            continue
+        try:
+            xml_text = domain_dumpxml(runner, other)
+            snaps = list_snapshots(runner, other)
+        except ExecutionError as exc:
+            raise ExecutionError(
+                f"cannot read disks of other VM {other!r} to verify shared-disk safety: {exc}"
+            ) from exc
+
+        domain_disks, domain_cdrom_chains = _extract_domain_disks_and_cdroms(xml_text)
+
+        # Record hard disks and resolve their full backing chains through vol-dumpxml.
+        hard_disk_tops: list[Path] = []
+        for disk in domain_disks:
+            for path in disk.chain:
+                deps.setdefault(path, set()).add(other)
+            if disk.chain:
+                hard_disk_tops.append(disk.chain[-1])
+        for snap in snaps:
+            if snap.memory_file is not None:
+                deps.setdefault(snap.memory_file, set()).add(other)
+            for disk in snap.disks:
+                for path in disk.chain:
+                    deps.setdefault(path, set()).add(other)
+                if disk.chain:
+                    hard_disk_tops.append(disk.chain[-1])
+
+        for leaf in dict.fromkeys(hard_disk_tops):
+            chain, failed, refreshed = resolve_volume_backing_chain(
+                runner, leaf, refreshed=refreshed, allow_qemu_img_fallback=False
+            )
+            for path in chain[:-1] if failed else chain:
+                deps.setdefault(path, set()).add(other)
+            if not failed:
+                continue
+
+            unresolved = chain[-1]
+            try:
+                unresolved.stat()
+            except FileNotFoundError:
+                # Definitely missing on disk (e.g. stale snapshot path or removed disk); skip.
+                continue
+            except OSError:
+                # Permission or other stat error: cannot assume missing; try qemu-img then refuse.
+                pass
+
+            qemu_chain = qemu_img_backing_chain(runner, unresolved)
+            if qemu_chain is not None:
+                for path in qemu_chain:
+                    deps.setdefault(path, set()).add(other)
+                continue
+
+            raise ExecutionError(
+                f"cannot inspect backing chain for disk {unresolved} of other VM {other!r}; "
+                "stopping rather than guessing whether it shares storage with target VMs "
+                f"(if {unresolved} is outside a libvirt storage pool, add {unresolved.parent} "
+                "as a storage pool and retry)"
+            )
+
+        # Record CD-ROM overlays/ISOs referenced by the other domain.
+        cdrom_starts: list[Path] = []
+        for cd_chain in (*domain_cdrom_chains, *(c for s in snaps for c in s.cdrom_chains)):
+            for path in cd_chain:
+                deps.setdefault(path, set()).add(other)
+            if cd_chain:
+                cdrom_starts.append(cd_chain[-1])
+
+        for path in dict.fromkeys(cdrom_starts):
+            chain, _failed, refreshed = resolve_volume_backing_chain(
+                runner, path, refreshed=refreshed, allow_qemu_img_fallback=True
+            )
+            for item in chain:
+                deps.setdefault(item, set()).add(other)
+
+    return deps
+
+
 def inspect_vm_volumes(
     runner: Runner,
     vm_name: VmName,
     metadata: VmMetadata,
     *,
     snapshots: Sequence[SnapshotInfo] | None = None,
+    other_domain_deps: Mapping[Path, set[VmName]] | None = None,
 ) -> VmVolumePlan:
-    """Walk domain XML and snapshot XML chains to classify every attached volume."""
-    xml_text = domain_dumpxml(runner, vm_name)
-    domain_disks, cdrom_paths = _extract_domain_disks_and_cdroms(xml_text)
-    cdrom_set = set(cdrom_paths)
+    """Walk domain XML, snapshot XML, and ``vol-dumpxml`` chains to classify every volume."""
+    refreshed = False
+    warnings: list[str] = []
+    other_paths = set(other_domain_deps) if other_domain_deps is not None else set()
 
+    xml_text = domain_dumpxml(runner, vm_name)
+    domain_disks, domain_cdrom_chains = _extract_domain_disks_and_cdroms(xml_text)
     snap_infos = list_snapshots(runner, vm_name) if snapshots is None else snapshots
+
+    # Classify CD-ROM chains from domain XML and snapshots:
+    # always treat the LAST file in a verified chain as the base ISO regardless of extension.
+    # If lookup fails, keep the file and warn.
+    cdrom_overlays: list[Path] = []
+    base_cdroms: list[Path] = []
+
+    raw_cdrom_chains: list[tuple[Path, ...]] = list(domain_cdrom_chains)
+    for snap in snap_infos:
+        raw_cdrom_chains.extend(snap.cdrom_chains)
+
+    for raw_chain in raw_cdrom_chains:
+        full_chain: list[Path] = list(raw_chain)
+        tail_chain, failed, refreshed = resolve_volume_backing_chain(
+            runner, raw_chain[-1], refreshed=refreshed, allow_qemu_img_fallback=False
+        )
+        for item in tail_chain[1:]:
+            if item not in full_chain:
+                full_chain.append(item)
+
+        if failed:
+            # Lookup failed: keep the unresolved leaf (and warn), never delete blindly.
+            unresolved = full_chain[-1]
+            if unresolved not in base_cdroms:
+                base_cdroms.append(unresolved)
+            warn = (
+                f"could not inspect CD-ROM volume {unresolved} on {vm_name!r}; leaving it untouched"
+            )
+            if warn not in warnings:
+                warnings.append(warn)
+            # Any inline layers strictly above the unresolved leaf are known overlays.
+            for overlay in full_chain[:-1]:
+                if overlay not in cdrom_overlays:
+                    cdrom_overlays.append(overlay)
+            continue
+
+        # Verified chain: last element is the base ISO (kept), anything above it is an overlay.
+        leaf_iso = full_chain[-1]
+        if leaf_iso not in base_cdroms:
+            base_cdroms.append(leaf_iso)
+        for overlay in full_chain[:-1]:
+            if overlay not in cdrom_overlays:
+                cdrom_overlays.append(overlay)
+
+    cdrom_set = set(base_cdroms)
+
     memory_files: list[Path] = []
-    all_disks: list[SnapshotDisk] = list(domain_disks)
+    all_disks: list[SnapshotDisk] = []
+    for disk in domain_disks:
+        expanded = list(disk.chain)
+        if expanded:
+            tail_chain, _failed, refreshed = resolve_volume_backing_chain(
+                runner, expanded[-1], refreshed=refreshed, allow_qemu_img_fallback=False
+            )
+            for item in tail_chain[1:]:
+                if item not in expanded:
+                    expanded.append(item)
+        all_disks.append(SnapshotDisk(target=disk.target, chain=tuple(expanded)))
+
     for snap in snap_infos:
         if (
             snap.memory_file is not None
@@ -934,7 +1120,16 @@ def inspect_vm_volumes(
             and snap.memory_file not in memory_files
         ):
             memory_files.append(snap.memory_file)
-        all_disks.extend(snap.disks)
+        for disk in snap.disks:
+            expanded = list(disk.chain)
+            if expanded:
+                tail_chain, _failed, refreshed = resolve_volume_backing_chain(
+                    runner, expanded[-1], refreshed=refreshed, allow_qemu_img_fallback=False
+                )
+                for item in tail_chain[1:]:
+                    if item not in expanded:
+                        expanded.append(item)
+            all_disks.append(SnapshotDisk(target=disk.target, chain=tuple(expanded)))
 
     known_managed = set(metadata.volumes)
     managed_targets: set[str] = {
@@ -948,7 +1143,7 @@ def inspect_vm_volumes(
     seen_managed: set[Path] = set()
     seen_extra: set[Path] = set()
 
-    for path in metadata.volumes:
+    for path in (*metadata.volumes, *cdrom_overlays):
         if path not in cdrom_set and path not in seen_managed:
             seen_managed.add(path)
             managed_paths.append(path)
@@ -970,21 +1165,124 @@ def inspect_vm_volumes(
                 seen_extra.add(path)
                 extra_paths.append(path)
 
+    # Scan pools for unattached abandoned overlays backed by this VM's disks or CD-ROMs
+    # (skipping anything referenced by other VMs) and flag uncertain matches as UNTRACKED.
+    known_all = set(managed_paths) | set(extra_paths)
+    orphaned = discover_orphaned_overlays(
+        runner,
+        base_volumes=tuple(known_all | cdrom_set),
+        exclude_paths=known_all | cdrom_set | other_paths,
+    )
+    for path in orphaned:
+        if path not in seen_managed and path not in seen_extra:
+            seen_extra.add(path)
+            extra_paths.append(path)
+
     return VmVolumePlan(
         managed_volumes=tuple(managed_paths),
         extra_volumes=tuple(extra_paths),
         memory_files=tuple(memory_files),
-        cdrom_paths=cdrom_paths,
+        cdrom_paths=tuple(base_cdroms),
+        warnings=tuple(warnings),
     )
 
 
-def remove_vm(runner: Runner, vm_name: VmName, volumes: Sequence[Path]) -> tuple[str, ...]:
-    """Destroy, undefine (with snapshots & saved state), delete volumes, and return any errors."""
+def discover_orphaned_overlays(
+    runner: Runner,
+    *,
+    base_volumes: Sequence[Path],
+    exclude_paths: set[Path],
+) -> tuple[Path, ...]:
+    """Find abandoned qcow2 branch overlays in libvirt pools whose backingStore hits BASE_VOLUMES."""
+    if not base_volumes:
+        return ()
+
+    # Refresh active pools so newly created post-revert overlays appear in vol-list.
+    pool_list_res = virsh(runner, "pool-list", "--name", check=False)
+    active_pools = (
+        [line.strip() for line in pool_list_res.stdout.splitlines() if line.strip()]
+        if pool_list_res.returncode == 0
+        else []
+    )
+    for pool in active_pools:
+        virsh(runner, "pool-refresh", pool, check=False)
+
+    pools: list[str] = []
+    for vol in base_volumes:
+        pool_res = virsh(runner, "vol-pool", str(vol), check=False)
+        pool_name = pool_res.stdout.strip() if pool_res.returncode == 0 else ""
+        if pool_name and pool_name not in pools:
+            pools.append(pool_name)
+
+    if not pools:
+        return ()
+
+    stems = {vol.stem for vol in base_volumes}
+    candidates: list[Path] = []
+    seen_candidates: set[Path] = set()
+    for pool in pools:
+        vol_list_res = virsh(runner, "vol-list", pool, check=False)
+        if vol_list_res.returncode != 0:
+            continue
+        for line in vol_list_res.stdout.splitlines()[2:]:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            vol_path = Path(parts[-1])
+            if vol_path in exclude_paths or vol_path in seen_candidates:
+                continue
+            # Only inspect volumes whose name starts with one of this VM's base stems + '.'.
+            if any(vol_path.name.startswith(f"{stem}.") for stem in stems):
+                seen_candidates.add(vol_path)
+                candidates.append(vol_path)
+
+    if not candidates:
+        return ()
+
+    # Map each candidate volume to its backingStore path from `virsh vol-dumpxml`.
+    backing_by_vol: dict[Path, Path] = {}
+    for vol_path in candidates:
+        xml_res = virsh(runner, "vol-dumpxml", str(vol_path), check=False)
+        if xml_res.returncode != 0:
+            continue
+        root = _parse_xml_or_none(xml_res.stdout)
+        if root is None:
+            continue
+        backing_path_text = (root.findtext("./backingStore/path") or "").strip()
+        if backing_path_text:
+            backing_by_vol[vol_path] = Path(backing_path_text)
+
+    # Transitively match any overlay whose backingStore leads back to this VM's volumes.
+    chain_members: set[Path] = set(base_volumes)
+    orphaned: list[Path] = []
+    changed = True
+    while changed:
+        changed = False
+        for vol_path, backing in backing_by_vol.items():
+            if vol_path not in chain_members and backing in chain_members:
+                chain_members.add(vol_path)
+                orphaned.append(vol_path)
+                changed = True
+
+    return tuple(orphaned)
+
+
+def remove_vm(
+    runner: Runner,
+    vm_name: VmName,
+    volumes: Sequence[Path],
+    *,
+    uefi: bool = False,
+) -> tuple[str, ...]:
+    """Destroy, undefine (with snapshots, saved state, and NVRAM if UEFI), and delete volumes."""
     state = domain_state(runner, vm_name)
     if state != "shut off":
         virsh(runner, "destroy", str(vm_name))
 
-    virsh(runner, "undefine", str(vm_name), "--snapshots-metadata", "--managed-save")
+    undefine_args = ["undefine", str(vm_name), "--snapshots-metadata", "--managed-save"]
+    if uefi:
+        undefine_args.append("--nvram")
+    virsh(runner, *undefine_args)
     return delete_volumes_and_refresh_pools(runner, volumes)
 
 
@@ -1079,26 +1377,20 @@ def _parse_xml_or_none(xml_text: str) -> ET.Element | None:
 
 def _extract_domain_disks_and_cdroms(
     domain_xml: str,
-) -> tuple[tuple[SnapshotDisk, ...], tuple[Path, ...]]:
+) -> tuple[tuple[SnapshotDisk, ...], tuple[tuple[Path, ...], ...]]:
     root = _parse_xml_or_none(domain_xml)
     if root is None:
         return ((), ())
 
     disks: list[SnapshotDisk] = []
-    cdroms: list[Path] = []
-    seen_cdroms: set[Path] = set()
+    cdrom_chains: list[tuple[Path, ...]] = []
 
     for disk_el in root.findall("./devices/disk"):
         device_type = disk_el.attrib.get("device", "disk")
         if device_type == "cdrom":
-            source = disk_el.find("source")
-            if source is not None:
-                raw_file = source.attrib.get("file", "").strip()
-                if raw_file:
-                    path = Path(raw_file)
-                    if path not in seen_cdroms:
-                        seen_cdroms.add(path)
-                        cdroms.append(path)
+            chain = collect_source_chain(disk_el)
+            if chain and chain not in cdrom_chains:
+                cdrom_chains.append(chain)
             continue
         target_el = disk_el.find("target")
         target = target_el.attrib.get("dev", "").strip() or None if target_el is not None else None
@@ -1106,7 +1398,7 @@ def _extract_domain_disks_and_cdroms(
         if chain:
             disks.append(SnapshotDisk(target=target, chain=chain))
 
-    return (tuple(disks), tuple(cdroms))
+    return (tuple(disks), tuple(cdrom_chains))
 
 
 def _first_ipv4_from_output(text: str) -> IPv4Address | None:
