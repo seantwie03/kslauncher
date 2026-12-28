@@ -23,6 +23,7 @@ from kslauncher.access import (
     resolve_vm_ssh_key_path,
     sync_fleet_ssh_config,
 )
+from kslauncher.completion import SUPPORTED_SHELLS, generate_completion, resolve_shell
 from kslauncher.config import (
     FleetConfig,
     FleetName,
@@ -279,6 +280,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap_rm.add_argument("--snap", required=True, help="Snapshot name to delete.")
     p_snap_rm.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt.")
 
+    p_completion = sub.add_parser(
+        "completion",
+        help="Generate a shell completion script for bash, zsh, or fish.",
+    )
+    p_completion.add_argument(
+        "shell",
+        nargs="?",
+        choices=SUPPORTED_SHELLS,
+        help="Target shell (defaults to $SHELL).",
+    )
+
     return parser
 
 
@@ -299,7 +311,7 @@ def main(
         return int(ExitCode.BAD_INPUT)
 
     try:
-        return _dispatch(args, rt)
+        return _dispatch(args, rt, parser)
     except KslauncherError as exc:
         print(f"error: {exc}", file=rt.stderr)
         return int(exc.exit_code)
@@ -311,10 +323,12 @@ def main(
         return int(ExitCode.INTERRUPTED)
 
 
-def _dispatch(args: argparse.Namespace, rt: CliRuntime) -> int:
+def _dispatch(args: argparse.Namespace, rt: CliRuntime, parser: argparse.ArgumentParser) -> int:
     cmd: str = args.command
     if cmd == "doctor":
         return _cmd_doctor(rt)
+    if cmd == "completion":
+        return _cmd_completion(rt, parser=parser, shell_arg=args.shell)
     if cmd == "validate":
         return _cmd_validate(rt, fleet_arg=args.fleet, vm_names=args.vms)
     if cmd == "render":
@@ -510,6 +524,17 @@ def _cmd_doctor(rt: CliRuntime) -> int:
     print(format_doctor_report(results), file=rt.stdout)
     if any(item.status == "fail" for item in results):
         return int(ExitCode.MISSING_PREREQUISITE)
+    return int(ExitCode.SUCCESS)
+
+
+def _cmd_completion(
+    rt: CliRuntime,
+    *,
+    parser: argparse.ArgumentParser,
+    shell_arg: str | None,
+) -> int:
+    shell = resolve_shell(shell_arg, environ=rt.environ)
+    rt.stdout.write(generate_completion(parser, shell))
     return int(ExitCode.SUCCESS)
 
 

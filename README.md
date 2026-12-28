@@ -1,8 +1,8 @@
 # kslauncher
 
-`kslauncher` is a standalone Python CLI for creating, snapshotting, reverting, and tearing down KVM/libvirt (`qemu:///system`) virtual machines from Kickstart files. It requires no Ansible runtime and no `sudo` once your user is in the `libvirt` group.
+`kslauncher` is a standalone Python CLI for creating, snapshotting, reverting, and tearing down KVM/libvirt (`qemu:///system`) virtual machines from Kickstart files.
 
-## Smallest Working Config
+## Minimal Config
 
 Save this as `kslauncher.toml` next to a `server.ks` Kickstart file:
 
@@ -22,7 +22,7 @@ uv tool install --editable .
 kslauncher doctor
 ```
 
-From a directory containing a `*kslauncher.toml` file (such as [`examples/rhel-lab/`](examples/rhel-lab/README.md)):
+From the directory containing `kslauncher.toml` (or [`examples/rhel-lab/`](examples/rhel-lab/README.md)):
 
 ```sh
 kslauncher validate
@@ -51,10 +51,11 @@ Run `kslauncher <command> --help` for flags.
 - `snap list` — Show snapshots and timestamps per VM.
 - `snap revert` — Revert target VMs in parallel to a named snapshot or each VM's latest snapshot.
 - `snap rm` — Delete a named internal snapshot across target VMs in parallel.
+- `completion` — Generate static shell completion scripts for `bash`, `zsh`, or `fish`.
 
 ## Documentation
 
 - [Configuration Reference](docs/configuration.md) — Every `kslauncher.toml` setting, defaults merging, path resolution, and `.j2` template variables.
-- [Usage Guide](docs/usage.md) — Target resolution, creating/rebuilding, snapshots, `rm` safety, SSH/inventory/consoles, moving folders, and host file locations.
+- [Usage Guide](docs/usage.md) — Target resolution, creating/rebuilding, snapshots, `rm` safety, SSH/inventory/consoles, libvirt metadata, moving folders, and host file locations.
 - [RHEL 10 Lab Example](examples/rhel-lab/README.md) — Flagship four-VM RHCSA/RHCE practice fleet.
 - [AGENTS.md](AGENTS.md) — Code conventions, module map, design decisions, and test checks.

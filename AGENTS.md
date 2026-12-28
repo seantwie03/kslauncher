@@ -19,6 +19,7 @@ This file provides guidance to coding agents working in the `kslauncher` reposit
 - `src/kslauncher/access.py` — Generated Ed25519 keys, `~/.ssh/config.d/kslauncher-<fleet>.conf` syncing, and per-fleet `known_hosts` management.
 - `src/kslauncher/inventory.py` — Hand-written YAML and JSON Ansible inventory emitters (`ansible_user` defaults to `ssh_users[0]`, falling back to `root`).
 - `src/kslauncher/console.py` — Detached `virt-viewer`, `virsh console`, and Cockpit console launcher.
+- `src/kslauncher/completion.py` — Static Bash, Zsh, and Fish completion script generators introspected from `build_parser()`.
 
 ## Design Decisions
 
@@ -31,19 +32,19 @@ This file provides guidance to coding agents working in the `kslauncher` reposit
 
 ## Validation Commands
 
-Run all of these before finishing a task and verify every check passes:
+Run `mise run check` before finishing a task and verify every check passes (run `mise install` first if `editorconfig-checker` is not installed yet). Individual task shortcuts defined in `mise.toml` are `fmt`, `fmt-check`, `lint`, `typecheck`, `test`, and `ec`.
+
+If `mise` is not available, run the underlying checks directly:
 
 ```sh
 uv run ruff format --check
 uv run ruff check
 uv run ty check
 uv run pytest
-ec
+editorconfig-checker  # or `ec` if installed under that name
 ```
 
-### Mise Tasks
-
-`mise.toml` pins `editorconfig-checker` under `[tools]` and defines task shortcuts (`fmt`, `fmt-check`, `lint`, `typecheck`, `test`, `ec`, `check`) that wrap the commands above (`mise run check` runs all five validation checks). Do not add `uv` or `python` to `[tools]` (use the global `uv` and let `uv` manage Python), and do not enable `.venv` auto-activation. Update `mise.toml` whenever project validation commands change.
+`mise.toml` pins `editorconfig-checker` under `[tools]`. Do not add `uv` or `python` to `[tools]` (use the global `uv` and let `uv` manage Python), and do not enable `.venv` auto-activation. Update `mise.toml` whenever project validation commands change.
 
 ## Documentation Rules
 

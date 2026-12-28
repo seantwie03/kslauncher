@@ -46,6 +46,22 @@ Before modifying anything, `kslauncher rm` prints a full deletion summary and as
   - `cockpit`: Opens `https://localhost:9090/machines` via `xdg-open` when `cockpit-machines` is installed and `cockpit.socket` is active. Note that Cockpit's in-browser graphical console requires VNC rather than `virt-install`'s default SPICE (`virt_install_args = ["--graphics", "vnc"]` if you want in-browser graphics), though Cockpit can also download a `.vv` viewer file for SPICE.
   - `auto` (default): Uses `viewer` when the VM has `<graphics>`, a GUI session (`DISPLAY`/`WAYLAND_DISPLAY`) is active, and `virt-viewer` is installed; falls back to Cockpit if active, otherwise `serial`.
 
+## Libvirt Metadata
+
+`kslauncher` keeps no sidecar state database. Instead, it stores authoritative state directly in `qemu:///system` as libvirt `<metadata>` XML under the custom namespace `urn:kslauncher:1` (key `kslauncher`):
+
+- **VM metadata (`<vm>`):** After `virt-install` creates a domain, `kslauncher create` stamps `<vm>` XML into the domain's persistent config (and live XML while active) via `virsh metadata`. It records `<fleet>` (fleet name), `<source>` (absolute path to the `*kslauncher.toml` file), `<network>`, optional `<managed_network>` (when attached to a fleet-owned `[network]`), optional `<ip>` (static IPv4 address), `<boot>` (`bios` or `uefi`), `<groups>`, `<ssh_users>`, optional `<ssh_key>` (resolved private key path), `<ssh_key_generated>` (`true`/`false`), `<ssh_config>` (`true`/`false`), and `<volumes>` (disk volume paths created by `kslauncher`).
+- **Network metadata (`<network>`):** When `kslauncher create` defines a fleet-owned `[network]`, it embeds `<kslauncher:network xmlns:kslauncher="urn:kslauncher:1">` inside the network's `<metadata>` element with `<fleet>` and `<source>`.
+- **Ownership and safety:** Only domains and networks tagged with `urn:kslauncher:1` are visible to or managed by `kslauncher`. Pre-existing untagged VMs or networks—or ones tagged with a different fleet—are never adopted, modified, or removed (`create` errors on name collisions instead).
+- **What relies on it:** Lifecycle commands (`ps`, `start`, `stop`, `rm`, `inventory`, `snap`) read VM metadata directly so `--fleet <name>` works from any directory without the TOML file; config commands (`validate`, `render`, `create`) use `<source>` to resolve a fleet name back to its TOML file; `rm` compares a VM's current disks against `<volumes>` to flag disks added outside `kslauncher` as `UNTRACKED`; and comparing the current TOML path against `<source>` triggers moved-folder adoption.
+
+To inspect the stored metadata directly:
+
+```sh
+virsh --connect qemu:///system metadata <vm> --uri urn:kslauncher:1 --config
+virsh --connect qemu:///system net-dumpxml <network>
+```
+
 ## Moving a Project Folder and Host File Locations
 
 If you move or rename a fleet directory while its VMs still exist in libvirt, `kslauncher` notices that the stored source config path no longer exists:
@@ -61,3 +77,11 @@ Files `kslauncher` writes on the host:
 - `~/.local/share/kslauncher/known_hosts/<fleet>` — Per-fleet SSH `known_hosts` file.
 - `~/.ssh/config.d/kslauncher-<fleet>.conf` (`0600`) — Generated SSH host aliases (`ssh_config = true`).
 - Libvirt `<metadata>` (`urn:kslauncher:1`) — Authoritative VM and managed-network state stored directly in `qemu:///system`.
+
+## Shell Completion
+
+`kslauncher completion [bash|zsh|fish]` prints a static completion script to stdout (completing commands, `snap` subcommands, flags, fixed choices like `--mode`, `*kslauncher.toml` files/directories for `--fleet`, and `[vms.<name>]` VM names parsed from `--fleet <file>` or a single `*kslauncher.toml` in the current directory). When the shell argument is omitted, `kslauncher` infers it from `$SHELL` (note that `$SHELL` reflects your login shell rather than a subshell, so passing the shell name explicitly is recommended in shell startup files):
+
+- **Bash:** Add `source <(kslauncher completion bash)` to `~/.bashrc`, or write it to `~/.local/share/bash-completion/completions/kslauncher`. The generated `_kslauncher` function reads only `COMP_WORDS` and `COMP_CWORD` (not `COMP_LINE`), so wrapper scripts can shift those variables and call `_kslauncher` directly.
+- **Zsh:** Write `kslauncher completion zsh > "${fpath[1]}/_kslauncher"` and run `compinit`, or add `source <(kslauncher completion zsh)` to `~/.zshrc` after `compinit`.
+- **Fish:** Write `kslauncher completion fish > ~/.config/fish/completions/kslauncher.fish`, or run `kslauncher completion fish | source`.
