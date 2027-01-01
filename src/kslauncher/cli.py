@@ -18,8 +18,10 @@ from kslauncher.access import (
     SshHostEntry,
     cleanup_fleet_access,
     ensure_generated_ssh_key,
+    entries_from_fleet,
     fleet_needs_generated_key,
     remove_known_hosts_entries,
+    resolve_live_ssh_key_path,
     resolve_vm_ssh_key_path,
     sync_fleet_ssh_config,
 )
@@ -43,6 +45,7 @@ from kslauncher.errors import (
     KslauncherError,
     NotFoundError,
 )
+from kslauncher.guest_ssh import GuestLogin, setup_guest_user
 from kslauncher.inventory import (
     collect_inventory_hosts,
     render_inventory_json,
@@ -199,6 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Wait until every targeted VM accepts SSH connections on port 22.",
     )
 
+    p_setup_ssh = sub.add_parser(
+        "setup-ssh", help="Give yourself SSH access to running VMs, such as another user's."
+    )
+    p_setup_ssh.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names to set up.")
+    p_setup_ssh.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
+
     p_stop = sub.add_parser("stop", help="Shut down kslauncher-managed VMs.")
     p_stop.add_argument("vms", nargs="*", metavar="vm", help="Optional VM names to stop.")
     p_stop.add_argument("--fleet", help="Fleet *kslauncher.toml path or fleet name.")
@@ -347,6 +356,8 @@ def _dispatch(args: argparse.Namespace, rt: CliRuntime, parser: argparse.Argumen
         return _cmd_ps(rt, fleet_arg=args.fleet, vm_names=args.vms, show_all=args.show_all)
     if cmd == "start":
         return _cmd_start(rt, fleet_arg=args.fleet, vm_names=args.vms, wait=args.wait)
+    if cmd == "setup-ssh":
+        return _cmd_setup_ssh(rt, fleet_arg=args.fleet, vm_names=args.vms)
     if cmd == "stop":
         return _cmd_stop(
             rt, fleet_arg=args.fleet, vm_names=args.vms, force=args.force, wait=args.wait
@@ -898,6 +909,76 @@ def _cmd_start(
     return int(ExitCode.SUCCESS)
 
 
+def _cmd_setup_ssh(rt: CliRuntime, *, fleet_arg: str | None, vm_names: Sequence[str]) -> int:
+    ensure_libvirt_prerequisites(rt.runner, host=rt.host)
+    fleet = _resolve_config_fleet(rt, fleet_arg=fleet_arg, check_paths=False)
+    _, all_vms, targets = _resolve_live_fleet(
+        rt, fleet_arg=fleet_arg, vm_names=vm_names, allow_empty=False
+    )
+    unknown = [str(vm.name) for vm in targets if vm.name not in fleet.vms]
+    if unknown:
+        raise BadInputError(f"VM(s) not in {fleet.source}: {', '.join(unknown)}")
+    incomplete = [
+        str(vm.name)
+        for vm in targets
+        if fleet.vms[vm.name].ssh_key is None or not fleet.vms[vm.name].ssh_users
+    ]
+    if incomplete:
+        raise BadInputError(
+            f"setup-ssh needs ssh_key and ssh_users for {', '.join(incomplete)}; "
+            f"add them in {fleet.source}, under [defaults] or the VM:\n"
+            '    ssh_key = "generate"\n'
+            '    ssh_users = ["<user>", "root"]'
+        )
+
+    known_hosts = rt.paths.known_hosts_path(fleet.name)
+    known_hosts.parent.mkdir(parents=True, exist_ok=True)
+    if fleet_needs_generated_key(fleet):
+        ensure_generated_ssh_key(rt.runner, fleet.name, paths=rt.paths)
+    live_ips = {vm.name: vm.metadata.ip for vm in all_vms}
+    entries = [
+        dc_replace(entry, ip=live_ips.get(entry.name, entry.ip))
+        for entry in entries_from_fleet(fleet, paths=rt.paths)
+    ]
+    sync_fleet_ssh_config(fleet.name, entries, paths=rt.paths)
+
+    failures: list[str] = []
+    for vm in targets:
+        try:
+            _setup_vm_ssh(rt, fleet=fleet, vm=vm, known_hosts=known_hosts)
+        except ExecutionError as exc:
+            failures.append(str(exc))
+    if failures:
+        raise ExecutionError("\n".join(failures))
+    return int(ExitCode.SUCCESS)
+
+
+def _setup_vm_ssh(rt: CliRuntime, *, fleet: FleetConfig, vm: ManagedVm, known_hosts: Path) -> None:
+    """Add the caller's key for each of the VM's ``ssh_users`` and check the logins."""
+    state = domain_state(rt.runner, vm.name)
+    if state != "running":
+        raise ExecutionError(
+            f"{vm.name}: is {state}; run `kslauncher start {vm.name} --wait`, then setup-ssh again"
+        )
+    ip = resolve_vm_ip(rt.runner, vm.name, vm.metadata)
+    if ip is None:
+        raise ExecutionError(f"{vm.name}: has no IP address yet; try again in a moment")
+    config = fleet.vms[vm.name]
+    private_key, _ = resolve_vm_ssh_key_path(config, fleet.name, paths=rt.paths)
+    assert private_key is not None  # _cmd_setup_ssh checked ssh_key
+    login = GuestLogin(
+        vm_name=vm.name,
+        ip=ip,
+        private_key=private_key,
+        public_key=private_key.with_name(f"{private_key.name}.pub"),
+        known_hosts=known_hosts,
+    )
+    for user in config.ssh_users:
+        added = setup_guest_user(rt.runner, rt.clock, login, user)
+        outcome = "added your SSH key" if added else "already have access"
+        print(f"{vm.name}: {user}: {outcome}", file=rt.stdout)
+
+
 def _cmd_stop(
     rt: CliRuntime,
     *,
@@ -1261,7 +1342,12 @@ def _execute_rm(
                 name=vm.name,
                 ip=vm.metadata.ip,
                 ssh_users=vm.metadata.ssh_users,
-                ssh_key=vm.metadata.ssh_key,
+                ssh_key=resolve_live_ssh_key_path(
+                    fleet_name,
+                    ssh_key=vm.metadata.ssh_key,
+                    ssh_key_generated=vm.metadata.ssh_key_generated,
+                    paths=rt.paths,
+                ),
                 ssh_config=vm.metadata.ssh_config,
             )
             for vm in remaining

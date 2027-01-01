@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,37 @@ PLACEHOLDER_PRIVATE_KEY = (
     "kslauncher-placeholder-private-key-generated-on-create\n"
     "-----END OPENSSH PRIVATE KEY-----"
 )
+
+# Runs after the user's own %post sections, so that it also finds users that
+# they create. The SELinux boolean lets the guest agent add more keys later.
+_SSH_SECTIONS = """
+# Added by kslauncher, for ssh_key and ssh_users.
+%packages
+qemu-guest-agent
+%end
+
+%post --log=/root/ks-kslauncher-ssh.log
+public_key={public_key}
+for user in {users}; do
+    if ! id "$user"; then
+        echo "no SSH key added: user $user does not exist"
+        continue
+    fi
+    dir=$(getent passwd "$user" | cut -d: -f6)/.ssh
+    keys=$dir/authorized_keys
+    install -d -m 0700 -o "$user" -g "$(id -g "$user")" "$dir"
+    # A last line without a newline would swallow the key.
+    if [ -s "$keys" ] && [ -n "$(tail -c 1 "$keys")" ]; then
+        echo >>"$keys"
+    fi
+    grep -qsxF "$public_key" "$keys" || echo "$public_key" >>"$keys"
+    chown "$user:$(id -g "$user")" "$keys"
+    chmod 0600 "$keys"
+    restorecon -RF "$dir"
+done
+setsebool -P virt_qemu_ga_manage_ssh on
+%end
+"""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,16 +117,18 @@ def render_kickstart(
 ) -> RenderedKickstart:
     """Return the final kickstart text for VM.
 
-    Plain ``.ks``/``.cfg`` files are returned verbatim without Jinja2. Files
-    ending in ``.j2`` are rendered with ``StrictUndefined`` and the documented
-    ``vm``, ``fleet``, and user ``vars`` context.
+    Plain ``.ks``/``.cfg`` files are used verbatim without Jinja2. Files ending
+    in ``.j2`` are rendered with ``StrictUndefined`` and the documented ``vm``,
+    ``fleet``, and user ``vars`` context. With both ``ssh_key`` and
+    ``ssh_users``, sections that set up SSH access are appended to either kind.
     """
     try:
         raw_text = vm.kickstart.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise BadInputError(f"cannot read kickstart {vm.kickstart}: {exc}") from exc
 
-    if vm.kickstart.suffix != ".j2":
+    is_template = vm.kickstart.suffix == ".j2"
+    if not is_template and not vm.ssh_users:
         return RenderedKickstart(text=raw_text, used_placeholder_key=False)
 
     key_material = _load_key_material(
@@ -102,7 +136,29 @@ def render_kickstart(
         generated_key_path=generated_key_path,
         allow_placeholders=allow_placeholders,
     )
+    text = _render_template(fleet, vm, raw_text, key_material) if is_template else raw_text
+    if key_material is not None and vm.ssh_users:
+        text = text.rstrip("\n") + "\n" + _ssh_sections(vm, key_material.public_key)
 
+    return RenderedKickstart(
+        text=text,
+        used_placeholder_key=key_material.is_placeholder if key_material is not None else False,
+    )
+
+
+def _ssh_sections(vm: VmConfig, public_key: str) -> str:
+    return _SSH_SECTIONS.format(
+        public_key=shlex.quote(public_key),
+        users=shlex.join(str(user) for user in vm.ssh_users),
+    )
+
+
+def _render_template(
+    fleet: FleetConfig,
+    vm: VmConfig,
+    raw_text: str,
+    key_material: KeyMaterial | None,
+) -> str:
     vm_ctx: dict[str, object] = {
         "name": str(vm.name),
         "vcpus": vm.vcpus,
@@ -137,16 +193,11 @@ def render_kickstart(
     )
     try:
         template = jinja_env.from_string(raw_text)
-        rendered = template.render(context)
+        return template.render(context)
     except (jinja2.TemplateError, TypeError, ValueError, ZeroDivisionError) as exc:
         raise BadInputError(
             f"[vms.{vm.name}] failed to render kickstart {vm.kickstart}: {exc}"
         ) from exc
-
-    return RenderedKickstart(
-        text=rendered,
-        used_placeholder_key=key_material.is_placeholder if key_material is not None else False,
-    )
 
 
 def stage_kickstart(

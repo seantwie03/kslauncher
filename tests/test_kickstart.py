@@ -4,6 +4,8 @@ import stat
 from pathlib import Path
 
 import pytest
+from pykickstart.parser import KickstartParser
+from pykickstart.version import RHEL10, makeVersion
 
 from kslauncher.config import VmName, load_fleet_config
 from kslauncher.errors import BadInputError
@@ -137,6 +139,42 @@ def test_generated_key_uses_placeholder_when_allowed_and_real_when_present(tmp_p
     real = render_kickstart(fleet, vm, generated_key_path=gen_key, allow_placeholders=True)
     assert real.used_placeholder_key is False
     assert real.text == "pub=REAL-PUB\n"
+
+
+@pytest.mark.parametrize("ks_name", ["plain.ks", "server.ks.j2"])
+def test_ssh_sections_are_appended_with_key_and_users(tmp_path: Path, ks_name: str) -> None:
+    (tmp_path / "id_ed25519").write_text("PRIV-KEY\n", encoding="utf-8")
+    (tmp_path / "id_ed25519.pub").write_text("ssh-ed25519 AAAA it's me\n", encoding="utf-8")
+    body = "%packages\n@core\n%end\n%post\nuseradd late\n%end"
+    cfg = _setup_fleet(
+        tmp_path,
+        ks_name,
+        body,
+        extra_toml='ssh_key = "id_ed25519"\nssh_users = ["student", "root"]\n',
+    )
+    fleet = load_fleet_config(cfg)
+    text = render_kickstart(fleet, fleet.vms[VmName("servera")]).text
+    assert text.startswith(f"{body}\n")
+    assert "for user in student root; do" in text
+
+    handler = makeVersion(RHEL10)
+    KickstartParser(handler).readKickstartFromString(text)
+    assert "qemu-guest-agent" in handler.packages.packageList
+    # The user's own %post runs first, so that the users it creates get the key too.
+    assert "useradd late" in handler.scripts[0].script
+    script = handler.scripts[-1].script
+    assert "public_key='ssh-ed25519 AAAA it'\"'\"'s me'" in script
+    assert "virt_qemu_ga_manage_ssh" in script
+    # Running an SSH server is left to the user's visible Kickstart.
+    assert "sshd" not in text
+
+
+@pytest.mark.parametrize("extra_toml", ['ssh_key = "generate"\n', 'ssh_users = ["root"]\n'])
+def test_ssh_sections_need_both_settings(tmp_path: Path, extra_toml: str) -> None:
+    cfg = _setup_fleet(tmp_path, "plain.ks", "reboot\n", extra_toml=extra_toml)
+    fleet = load_fleet_config(cfg)
+    rendered = render_kickstart(fleet, fleet.vms[VmName("servera")], allow_placeholders=True)
+    assert rendered.text == "reboot\n"
 
 
 def test_stage_and_remove_kickstarts_enforces_0700_and_0600(tmp_path: Path) -> None:

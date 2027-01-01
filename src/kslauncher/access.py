@@ -98,6 +98,21 @@ def resolve_vm_ssh_key_path(
             assert_never(unreachable)
 
 
+def resolve_live_ssh_key_path(
+    fleet: FleetName,
+    *,
+    ssh_key: Path | None,
+    ssh_key_generated: bool,
+    paths: AccessPaths,
+) -> Path | None:
+    """Return the caller's private key for a VM from its libvirt metadata.
+
+    The metadata has the path of whoever created the VM, and every user has a
+    generated key of their own.
+    """
+    return paths.generated_key_path(fleet) if ssh_key_generated else ssh_key
+
+
 def fleet_needs_generated_key(fleet: FleetConfig) -> bool:
     """Return True if any VM in FLEET uses ``ssh_key = "generate"``."""
     return any(isinstance(vm.ssh_key, GeneratedSshKey) for vm in fleet.vms.values())

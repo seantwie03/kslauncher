@@ -13,10 +13,11 @@ This file provides guidance to coding agents working in the `kslauncher` reposit
 - `src/kslauncher/errors.py` — Typed `KslauncherError` hierarchy mapped to consistent CLI exit codes (`1`, `2`, `3`, `130`).
 - `src/kslauncher/process.py` — Injectable `Runner` / `Clock` protocols and `run()` wrapper (`LC_ALL=C.UTF-8`, optional detached GUI spawn via `detach=True`).
 - `src/kslauncher/preflight.py` — `HostEnv` probes, `virsh()` helper, host prerequisite checks, and `kslauncher doctor`.
-- `src/kslauncher/kickstart.py` — Raw Kickstart staging, `.j2` rendering (`StrictUndefined`), and side-effect-free placeholder SSH keys.
+- `src/kslauncher/kickstart.py` — Raw Kickstart staging, `.j2` rendering (`StrictUndefined`), side-effect-free placeholder SSH keys, and the appended sections that set up SSH access.
 - `src/kslauncher/libvirt.py` — `qemu:///system` wrappers, `urn:kslauncher:1` XML metadata, managed NAT networks + `<dns><host>` syncing, `virt-install` command builder, volume/backing-chain inspection, shared-disk safety, and VM lifecycle (`create`/`start`/`stop`/`rm`).
 - `src/kslauncher/snapshots.py` — Parallel internal snapshot engine (`create`/`list`/`revert`/`rm`), `qcow2` disk/NVRAM compatibility checks, `<creationTime>` sorting, and external-snapshot rejection.
 - `src/kslauncher/access.py` — Generated Ed25519 keys, `~/.ssh/config.d/kslauncher-<fleet>.conf` syncing, and per-fleet `known_hosts` management.
+- `src/kslauncher/guest_ssh.py` — Adding the caller's SSH key to a running VM through the QEMU guest agent, checking the login, and explaining failures (`setup-ssh`).
 - `src/kslauncher/inventory.py` — Hand-written YAML and JSON Ansible inventory emitters (`ansible_user` defaults to `ssh_users[0]`, falling back to `root`).
 - `src/kslauncher/console.py` — Detached `virt-viewer`, `virsh console`, and Cockpit console launcher.
 - `src/kslauncher/completion.py` — Static Bash, Zsh, and Fish completion script generators introspected from `build_parser()`.
@@ -61,7 +62,7 @@ editorconfig-checker  # or `ec` if installed under that name
 
 ## External Commands & Testing
 
-- **Injected process runner:** Route every external command (`virsh`, `virt-install`, `virt-viewer`, `ssh-keygen`, `xdg-open`, `systemctl`, `qemu-img`, `osinfo-query`) through the injected `process` runner rather than calling `subprocess` directly from domain modules. Pass dependencies (runner, filesystem paths, clock) as parameters so tests can substitute fakes.
+- **Injected process runner:** Route every external command (`virsh`, `virt-install`, `virt-viewer`, `ssh`, `ssh-keygen`, `xdg-open`, `systemctl`, `qemu-img`, `osinfo-query`) through the injected `process` runner rather than calling `subprocess` directly from domain modules. Pass dependencies (runner, filesystem paths, clock) as parameters so tests can substitute fakes.
 - **No live libvirt in unit tests:** Unit tests must never invoke real `virsh`, `virt-install`, or other system tools; use `tests/fakes.py` and keep the autouse `subprocess` guard in `tests/conftest.py` active.
 - **Coverage:** `pytest` runs with `pytest-cov` (`--cov=kslauncher`) and `[tool.coverage.report] fail_under = 85` (target 85–90% coverage across `src/kslauncher/`). Give every new behavior unit tests.
 - **`pykickstart`:** Development-only dependency used in tests to parse rendered example Kickstart files; never import it in `src/kslauncher/`.

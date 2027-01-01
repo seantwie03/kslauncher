@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from kslauncher.access import AccessPaths
+from kslauncher.access import AccessPaths, resolve_live_ssh_key_path
 from kslauncher.config import FleetName, GroupName, UserName, VmName
 from kslauncher.errors import MissingPrerequisiteError
 from kslauncher.libvirt import ManagedVm, resolve_vm_ip
@@ -54,7 +54,12 @@ def collect_inventory_hosts(
                 ip=ip,
                 ansible_user=ansible_user,
                 groups=vm.metadata.groups,
-                ssh_key=vm.metadata.ssh_key,
+                ssh_key=resolve_live_ssh_key_path(
+                    fleet,
+                    ssh_key=vm.metadata.ssh_key,
+                    ssh_key_generated=vm.metadata.ssh_key_generated,
+                    paths=paths,
+                ),
                 known_hosts=known_hosts,
             )
         )

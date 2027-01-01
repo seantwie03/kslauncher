@@ -92,7 +92,7 @@ Device order is fixed: hard disks in `disks` order, then `install_iso` (when `at
 
 - `groups` (`list[string]`, default `[]`): Ansible inventory groups emitted under `all.children`; `"all"` and `"ungrouped"` are reserved and rejected.
 - `ssh_key` (`"generate"` | `string` path, default unset): Keypair for templates, SSH config, and inventory; `"generate"` creates a per-fleet Ed25519 key under `~/.local/share/kslauncher/keys/<fleet>/id_ed25519`, while a file path uses an existing private key and its sibling `<path>.pub` without storing secrets in TOML.
-- `ssh_users` (`list[string]`, default `[]`): Login usernames for SSH config and Ansible inventory; `ssh_users[0]` gets the plain `Host <vm>` SSH alias and is emitted as `ansible_user` (falling back to `"root"` when empty), while additional users get `Host <vm>-<user>`.
+- `ssh_users` (`list[string]`, default `[]`): Login usernames for SSH config and Ansible inventory; `ssh_users[0]` gets the plain `Host <vm>` SSH alias and is emitted as `ansible_user` (falling back to `"root"` when empty), while additional users get `Host <vm>-<user>`. With `ssh_key` set too, `kslauncher` appends [sections that set up SSH access](usage.md#ssh-ansible-inventory-and-consoles) to the Kickstart, plain or `.j2`.
 - `ssh_config` (`boolean`, default `false`): Generates `~/.ssh/config.d/kslauncher-<fleet>.conf` and ensures `Include config.d/*.conf` is at the top of `~/.ssh/config`; requires non-empty `ssh_users` and a static `ip` on every VM that enables it.
 
 ### Advanced

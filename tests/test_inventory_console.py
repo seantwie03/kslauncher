@@ -40,7 +40,7 @@ def _managed_vm(
             groups=tuple(GroupName(g) for g in groups),
             ssh_users=tuple(UserName(u) for u in ssh_users),
             ssh_key=ssh_key,
-            ssh_key_generated=True,
+            ssh_key_generated=ssh_key is not None,
             ssh_config=True,
             volumes=(Path(f"/var/lib/libvirt/images/{name}.qcow2"),),
         ),
@@ -85,7 +85,9 @@ def test_inventory_yaml_and_json_emission(tmp_path: Path) -> None:
     assert (
         "    root-only:\n      ansible_host: 172.25.250.11\n      ansible_user: root" in yaml_text
     )
-    assert "ansible_ssh_private_key_file: /keys/id_ed25519" in yaml_text
+    # A generated key is the caller's own, not the one that the VM's creator recorded.
+    own_key = paths.generated_key_path(FleetName("rhel-lab"))
+    assert f"ansible_ssh_private_key_file: {own_key}" in yaml_text
     assert "StrictHostKeyChecking=accept-new" in yaml_text
     assert f"UserKnownHostsFile={paths.known_hosts_path(FleetName('rhel-lab'))}" in yaml_text
     assert "  children:\n    graphical:\n      hosts:\n        workstation:" in yaml_text

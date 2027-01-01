@@ -43,6 +43,7 @@ Run `kslauncher <command> --help` for flags.
 - `create` — Create missing VMs and optional fleet networks; installs end with VMs shut off.
 - `ps` — List `kslauncher`-managed VMs with fleet, state, IP, and snapshot count.
 - `start` — Start shut-off or paused VMs (optionally waiting for SSH port 22).
+- `setup-ssh` — Give yourself SSH access to running VMs, such as VMs that another user created.
 - `stop` — Shut down running VMs gracefully or force power-off.
 - `rm` — Confirm and remove VMs, disks, managed networks, staged kickstarts, and fleet SSH files.
 - `inventory` — Emit an Ansible inventory in YAML or JSON.
