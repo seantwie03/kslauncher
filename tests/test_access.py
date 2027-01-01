@@ -1,5 +1,6 @@
 """Unit tests for SSH key generation, SSH config rendering, known_hosts, and cleanup."""
 
+import os
 import stat
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -94,6 +95,11 @@ def test_sync_ssh_config_and_cleanup_partial_then_full(tmp_path: Path) -> None:
     assert "IdentitiesOnly yes" in text
     assert "StrictHostKeyChecking accept-new" in text
     assert f"UserKnownHostsFile {paths.known_hosts_path(fleet)}" in text
+
+    # An up-to-date file is not rewritten.
+    os.utime(conf, (0, 0))
+    sync_fleet_ssh_config(fleet, [entry_a, entry_b], paths=paths)
+    assert conf.stat().st_mtime == 0
 
     known_hosts = paths.known_hosts_path(fleet)
     known_hosts.parent.mkdir(parents=True, exist_ok=True)

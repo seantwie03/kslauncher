@@ -247,7 +247,9 @@ def sync_fleet_ssh_config(
 
     ensure_ssh_include(paths=paths)
     paths.known_hosts_path(fleet).parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
+    # Leave an up-to-date file alone: a parallel ssh could read it half-written.
+    if not target.is_file() or target.read_text(encoding="utf-8") != content:
+        target.write_text(content, encoding="utf-8")
     os.chmod(target, 0o600)
     return target
 
